@@ -1,27 +1,101 @@
 import fs from "node:fs";
 import path from "node:path";
-import { pruneCargoIncremental } from "./lib.mjs";
+import {
+  collectCargoTargetDirs,
+  detectActiveToolchains,
+  pruneCargoIncremental,
+  pruneUnusedToolchains,
+  readDiskUsage,
+  runHighWaterCleanup,
+} from "./lib.mjs";
+
+const GIB = 1024 ** 3;
+
+function fmtUsage(u) {
+  if (!u) return "unknown";
+  return `${u.usedPct.toFixed(1)}% (${(u.freeBytes / GIB).toFixed(1)} GiB free)`;
+}
 
 function main() {
   const stickyDir = process.env.RUNS_ON_STICKYDISK_DIR ?? "";
   if (!stickyDir || !fs.existsSync(stickyDir)) return;
 
-  const days = Number.parseInt(process.env.INPUT_PRUNE_INCREMENTAL_DAYS ?? "3", 10);
-  if (!Number.isFinite(days) || days <= 0) return;
+  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+  const targetDirs = collectCargoTargetDirs(stickyDir, {
+    cargoTargetDir: process.env.CARGO_TARGET_DIR ?? "",
+    workspace,
+  });
 
-  const candidates = new Set([
-    process.env.CARGO_TARGET_DIR,
-    path.join(stickyDir, "cache", "cargo-target"),
-    process.env.GITHUB_WORKSPACE ? path.join(process.env.GITHUB_WORKSPACE, "target") : "",
-  ]);
-
-  let totalRemoved = 0;
-  for (const dir of candidates) {
-    if (!dir) continue;
-    totalRemoved += pruneCargoIncremental(dir, days);
+  // 1. Prune stale Cargo incremental session directories (never reused once superseded).
+  const incDays = Number.parseInt(process.env.INPUT_PRUNE_INCREMENTAL_DAYS ?? "3", 10);
+  if (Number.isFinite(incDays) && incDays > 0) {
+    let totalRemoved = 0;
+    for (const dir of targetDirs) {
+      totalRemoved += pruneCargoIncremental(dir, incDays);
+    }
+    if (totalRemoved > 0) {
+      console.log(
+        `Pruned ${totalRemoved} Cargo incremental session director${totalRemoved === 1 ? "y" : "ies"} older than ${incDays}d.`,
+      );
+    }
   }
-  if (totalRemoved > 0) {
-    console.log(`Pruned ${totalRemoved} Cargo incremental session director${totalRemoved === 1 ? "y" : "ies"} older than ${days}d for TRIM reclamation.`);
+
+  // 2. Stamp active toolchains and prune unused rustup/zig toolchains past TTL.
+  const toolchainDays = Number.parseInt(process.env.INPUT_TOOLCHAIN_TTL_DAYS ?? "14", 10);
+  if (Number.isFinite(toolchainDays) && toolchainDays > 0) {
+    const active = detectActiveToolchains({ stickyDir, workspace });
+    const stampsRoot = path.join(stickyDir, "cache", ".toolchain-stamps");
+
+    const rustupHome = process.env.RUSTUP_HOME || path.join(stickyDir, "cache", "rustup");
+    const removedRust = pruneUnusedToolchains({
+      toolchainsDir: path.join(rustupHome, "toolchains"),
+      stampsDir: path.join(stampsRoot, "rustup"),
+      activeNames: active.rustup,
+      ttlDays: toolchainDays,
+    });
+    if (removedRust.length > 0) {
+      console.log(
+        `Pruned ${removedRust.length} unused rustup toolchain(s) older than ${toolchainDays}d: ${removedRust.join(", ")}`,
+      );
+      // Dead artifacts from a retired rustc linger in target/*/deps forever; sweep target/ once.
+      for (const dir of targetDirs) {
+        if (!fs.existsSync(dir)) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
+        console.log(`Cleared ${dir} after rustup toolchain pruning to drop retired compiler artifacts.`);
+      }
+    }
+
+    const removedZig = pruneUnusedToolchains({
+      toolchainsDir: path.join(stickyDir, "cache", "zig", "toolchains"),
+      stampsDir: path.join(stampsRoot, "zig"),
+      activeNames: active.zig,
+      ttlDays: toolchainDays,
+    });
+    if (removedZig.length > 0) {
+      console.log(
+        `Pruned ${removedZig.length} unused zig toolchain(s) older than ${toolchainDays}d: ${removedZig.join(", ")}`,
+      );
+    }
+  }
+
+  // 3. Tiered high-water mark safety valve to prevent ENOSPC and full-disk resets.
+  const highWaterPct = Number.parseInt(process.env.INPUT_HIGH_WATER_PCT ?? "80", 10);
+  if (Number.isFinite(highWaterPct) && highWaterPct > 0) {
+    const res = runHighWaterCleanup({
+      stickyDir,
+      targetDirs,
+      highWaterPct,
+    });
+    if (res.triggered) {
+      console.log(
+        `Sticky disk crossed high-water mark (${fmtUsage(res.initialUsage)} -> ${fmtUsage(res.finalUsage)}): ${res.actions.join("; ") || "no removable caches found"}`,
+      );
+    } else if (res.initialUsage) {
+      console.log(`Sticky disk usage: ${fmtUsage(res.initialUsage)} (below ${highWaterPct}% high-water mark).`);
+    }
+  } else {
+    const usage = readDiskUsage(stickyDir);
+    if (usage) console.log(`Sticky disk usage: ${fmtUsage(usage)}.`);
   }
 }
 

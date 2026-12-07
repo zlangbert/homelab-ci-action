@@ -12,6 +12,14 @@ inputs:
     description: "Prune Cargo incremental session directories older than N days in the post step (0 disables)."
     required: false
     default: "3"
+  toolchain_ttl_days:
+    description: "Prune unused rustup and zig toolchains untouched for N days in the post step (0 disables)."
+    required: false
+    default: "14"
+  high_water_pct:
+    description: "Disk usage percentage threshold on the sticky disk that triggers tiered cache shedding in the post step (0 disables)."
+    required: false
+    default: "80"
   fail_if_unavailable:
     description: "Fail the step if a sticky disk was requested by the job but failed to mount."
     required: false

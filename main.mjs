@@ -1,5 +1,13 @@
 import fs from "node:fs";
-import { appendGithubFile, linkDir, parseStickyCache, planStickyMappings } from "./lib.mjs";
+import path from "node:path";
+import {
+  appendGithubFile,
+  detectActiveToolchains,
+  linkDir,
+  parseStickyCache,
+  planStickyMappings,
+  touchToolchainStamp,
+} from "./lib.mjs";
 
 const setOutput = (k, v) => appendGithubFile(process.env.GITHUB_OUTPUT, [`${k}=${v}`]);
 
@@ -67,6 +75,20 @@ async function main() {
   });
   appendGithubFile(process.env.GITHUB_ENV, envLines);
   appendGithubFile(process.env.GITHUB_PATH, plan.addPaths);
+
+  // Best-effort stamp for any already-installed active toolchains at job start.
+  const active = detectActiveToolchains({
+    stickyDir,
+    workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
+    env: { ...process.env, ...plan.envs },
+  });
+  const stampsRoot = path.join(stickyDir, "cache", ".toolchain-stamps");
+  for (const name of active.rustup) {
+    touchToolchainStamp(path.join(stampsRoot, "rustup"), name);
+  }
+  for (const ver of active.zig) {
+    touchToolchainStamp(path.join(stampsRoot, "zig"), ver);
+  }
 
   setOutput("stickydisk_dir", stickyDir);
   setOutput("stickydisk_name", stickyName);

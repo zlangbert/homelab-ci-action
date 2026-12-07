@@ -1,5 +1,6 @@
 // Core logic for the macOS RunsOn-compatible sticky_cache action (zero external deps).
 
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -217,23 +218,120 @@ export function planStickyMappings(entries, stickyDir, { home = os.homedir(), wo
   return { mkdirs, envs, addPaths, links };
 }
 
+const GIB = 1024 ** 3;
+const DAY_MS = 86_400_000;
+
+/**
+ * Finds Cargo `incremental` directories under `targetDir` (both `<profile>/incremental` and
+ * `<triple>/<profile>/incremental`).
+ */
+export function findIncrementalDirs(targetDir) {
+  const out = [];
+  if (!targetDir || !fs.existsSync(targetDir)) return out;
+  let entries;
+  try {
+    entries = fs.readdirSync(targetDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const lvl1 = path.join(targetDir, entry.name);
+    const direct = path.join(lvl1, "incremental");
+    if (fs.existsSync(direct)) {
+      out.push(direct);
+      continue;
+    }
+    let subEntries;
+    try {
+      subEntries = fs.readdirSync(lvl1, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const sub of subEntries) {
+      if (!sub.isDirectory()) continue;
+      const nested = path.join(lvl1, sub.name, "incremental");
+      if (fs.existsSync(nested)) {
+        out.push(nested);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Collects existing Cargo `target/` directories associated with the sticky disk and workspace.
+ */
+export function collectCargoTargetDirs(stickyDir, { cargoTargetDir = "", workspace = "" } = {}) {
+  const raw = [];
+  if (cargoTargetDir) raw.push(cargoTargetDir);
+  if (stickyDir) raw.push(path.join(stickyDir, "cache", "cargo-target"));
+  if (workspace) raw.push(path.join(workspace, "target"));
+
+  // Also discover `<stickyDir>/_work/<repo>/<repo>/target` when `:work` is enabled.
+  if (stickyDir) {
+    const workDir = path.join(stickyDir, "_work");
+    if (fs.existsSync(workDir)) {
+      try {
+        for (const a of fs.readdirSync(workDir, { withFileTypes: true })) {
+          if (!a.isDirectory() || a.name.startsWith("_")) continue;
+          const aPath = path.join(workDir, a.name);
+          for (const b of fs.readdirSync(aPath, { withFileTypes: true })) {
+            if (!b.isDirectory()) continue;
+            const candidate = path.join(aPath, b.name, "target");
+            if (fs.existsSync(candidate)) raw.push(candidate);
+          }
+        }
+      } catch {
+        // ignore unreadable dirs
+      }
+    }
+  }
+
+  const seen = new Set();
+  const result = [];
+  for (const dir of raw) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    let resolved = dir;
+    try {
+      resolved = fs.realpathSync(dir);
+    } catch {
+      // fall back to raw path
+    }
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      result.push(dir);
+    }
+  }
+  return result;
+}
+
 /**
  * Prunes Cargo incremental session subdirectories older than `maxAgeDays` under `targetDir`.
  * Returns the number of session directories removed.
  */
 export function pruneCargoIncremental(targetDir, maxAgeDays, nowMs = Date.now()) {
   if (!targetDir || maxAgeDays <= 0 || !fs.existsSync(targetDir)) return 0;
-  const cutoff = nowMs - maxAgeDays * 86_400_000;
+  const cutoff = nowMs - maxAgeDays * DAY_MS;
   let removed = 0;
 
-  for (const profile of fs.readdirSync(targetDir, { withFileTypes: true })) {
-    if (!profile.isDirectory()) continue;
-    const incDir = path.join(targetDir, profile.name, "incremental");
-    if (!fs.existsSync(incDir)) continue;
-    for (const crateDir of fs.readdirSync(incDir, { withFileTypes: true })) {
+  for (const incDir of findIncrementalDirs(targetDir)) {
+    let crateDirs;
+    try {
+      crateDirs = fs.readdirSync(incDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const crateDir of crateDirs) {
       if (!crateDir.isDirectory()) continue;
       const cratePath = path.join(incDir, crateDir.name);
-      for (const session of fs.readdirSync(cratePath, { withFileTypes: true })) {
+      let sessions;
+      try {
+        sessions = fs.readdirSync(cratePath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const session of sessions) {
         if (!session.isDirectory()) continue;
         const sessionPath = path.join(cratePath, session.name);
         try {
@@ -249,6 +347,325 @@ export function pruneCargoIncremental(targetDir, maxAgeDays, nowMs = Date.now())
     }
   }
   return removed;
+}
+
+/**
+ * Removes all Cargo `incremental/` directories under `targetDirs`.
+ * Returns the number of `incremental` directories removed.
+ */
+export function clearAllCargoIncremental(targetDirs) {
+  let removed = 0;
+  for (const dir of targetDirs) {
+    for (const incDir of findIncrementalDirs(dir)) {
+      try {
+        fs.rmSync(incDir, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // ignore race
+      }
+    }
+  }
+  return removed;
+}
+
+/**
+ * Returns disk usage statistics for `dir` via `statfsSync`.
+ */
+export function readDiskUsage(dir, statfs = fs.statfsSync) {
+  if (!dir || !fs.existsSync(dir)) return null;
+  try {
+    const st = statfs(dir);
+    const totalBytes = Number(st.blocks) * Number(st.bsize);
+    const freeBytes = Number(st.bavail) * Number(st.bsize);
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+    const usedBytes = Math.max(0, totalBytes - freeBytes);
+    const usedPct = (usedBytes / totalBytes) * 100;
+    return { totalBytes, freeBytes, usedBytes, usedPct };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Tiered high-water mark safety valve for the sticky disk.
+ *
+ * Below `highWaterPct` (and above `minFreeBytes`), hot caches are left untouched.
+ * Once triggered, sheds disposable caches cheapest-first until below `highWaterPct - 5`
+ * (and `minFreeBytes`):
+ *   Tier 1: all Cargo `target/<profile>/incremental` directories
+ *   Tier 2: re-extractable/re-downloadable caches (cargo registry/src, zig cache, npm/pnpm/bun/uv/pip/homebrew/go/xcode, cargo registry/cache & git checkouts)
+ *   Tier 3 (last resort, >= `criticalPct` or < `minFreeBytes`): Cargo `target/` directories
+ */
+export function runHighWaterCleanup({
+  stickyDir,
+  targetDirs = [],
+  highWaterPct = 80,
+  criticalPct = 90,
+  minFreeBytes = 16 * GIB,
+  statfs = fs.statfsSync,
+}) {
+  if (!stickyDir || highWaterPct <= 0) {
+    return { triggered: false, initialUsage: null, finalUsage: null, actions: [] };
+  }
+  const initialUsage = readDiskUsage(stickyDir, statfs);
+  if (!initialUsage) {
+    return { triggered: false, initialUsage: null, finalUsage: null, actions: [] };
+  }
+
+  // Only enforce the 16 GiB floor on disks >= 40 GiB so small sticky disks are governed by percentage.
+  const effectiveMinFree = initialUsage.totalBytes >= 40 * GIB ? minFreeBytes : 0;
+  const targetPct = Math.max(0, highWaterPct - 5);
+
+  const needsShedding = (u) =>
+    u.usedPct >= highWaterPct || (effectiveMinFree > 0 && u.freeBytes < effectiveMinFree);
+  const belowTarget = (u) =>
+    u.usedPct < targetPct && (effectiveMinFree === 0 || u.freeBytes >= effectiveMinFree);
+  const isCritical = (u) =>
+    u.usedPct >= criticalPct || (effectiveMinFree > 0 && u.freeBytes < effectiveMinFree);
+
+  if (!needsShedding(initialUsage)) {
+    return { triggered: false, initialUsage, finalUsage: initialUsage, actions: [] };
+  }
+
+  const actions = [];
+  let usage = initialUsage;
+
+  // Tier 1: all Cargo incremental directories.
+  const incRemoved = clearAllCargoIncremental(targetDirs);
+  if (incRemoved > 0) {
+    actions.push(`cleared ${incRemoved} Cargo incremental dir(s)`);
+    usage = readDiskUsage(stickyDir, statfs) ?? usage;
+    if (belowTarget(usage)) {
+      return { triggered: true, initialUsage, finalUsage: usage, actions };
+    }
+  }
+
+  // Tier 2: disposable caches from cheapest to most expensive to rebuild/re-fetch.
+  const cacheRoot = path.join(stickyDir, "cache");
+  const disposableCaches = [
+    ["cargo/registry/src", path.join(cacheRoot, "cargo", "registry", "src")],
+    ["zig/cache", path.join(cacheRoot, "zig", "cache")],
+    ["npm", path.join(cacheRoot, "npm")],
+    ["pnpm-store", path.join(cacheRoot, "pnpm-store")],
+    ["bun", path.join(cacheRoot, "bun")],
+    ["uv", path.join(cacheRoot, "uv")],
+    ["pip", path.join(cacheRoot, "pip")],
+    ["homebrew", path.join(cacheRoot, "homebrew")],
+    ["go/build", path.join(cacheRoot, "go", "build")],
+    ["go/mod", path.join(cacheRoot, "go", "mod")],
+    ["xcode/DerivedData", path.join(cacheRoot, "xcode", "DerivedData")],
+    ["xcode/swiftpm", path.join(cacheRoot, "xcode", "swiftpm")],
+    ["cargo/git/checkouts", path.join(cacheRoot, "cargo", "git", "checkouts")],
+    ["cargo/registry/cache", path.join(cacheRoot, "cargo", "registry", "cache")],
+  ];
+
+  for (const [label, dir] of disposableCaches) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      actions.push(`cleared cache/${label}`);
+    } catch {
+      continue;
+    }
+    usage = readDiskUsage(stickyDir, statfs) ?? usage;
+    if (belowTarget(usage)) {
+      return { triggered: true, initialUsage, finalUsage: usage, actions };
+    }
+  }
+
+  // Tier 3 (last resort): clear Cargo target/ so the next run takes one clean rebuild instead of ENOSPC.
+  if (isCritical(usage)) {
+    for (const dir of targetDirs) {
+      if (!fs.existsSync(dir)) continue;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+        actions.push(`cleared target dir ${dir}`);
+      } catch {
+        // ignore
+      }
+    }
+    usage = readDiskUsage(stickyDir, statfs) ?? usage;
+  }
+
+  return { triggered: true, initialUsage, finalUsage: usage, actions };
+}
+
+function stampPathFor(stampsDir, name) {
+  return path.join(stampsDir, name.replaceAll("/", "_"));
+}
+
+/**
+ * Touches a usage stamp file for a toolchain under `stampsDir`.
+ */
+export function touchToolchainStamp(stampsDir, name, nowMs = Date.now()) {
+  if (!stampsDir || !name) return;
+  fs.mkdirSync(stampsDir, { recursive: true });
+  const p = stampPathFor(stampsDir, name);
+  fs.writeFileSync(p, `${Math.floor(nowMs / 1000)}\n`, "utf8");
+  const sec = nowMs / 1000;
+  fs.utimesSync(p, sec, sec);
+}
+
+/**
+ * Touches stamps for active toolchains and prunes toolchains under `toolchainsDir` untouched
+ * for more than `ttlDays`. Never deletes an active toolchain or the sole remaining toolchain.
+ * Returns the list of pruned toolchain names.
+ */
+export function pruneUnusedToolchains({
+  toolchainsDir,
+  stampsDir,
+  activeNames = [],
+  ttlDays = 14,
+  nowMs = Date.now(),
+}) {
+  if (!toolchainsDir || !fs.existsSync(toolchainsDir)) return [];
+
+  let entries;
+  try {
+    entries = fs.readdirSync(toolchainsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const installed = entries
+    .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+    .map((e) => e.name)
+    .sort();
+
+  const installedSet = new Set(installed);
+  const activeSet = new Set();
+  for (const name of activeNames) {
+    if (name && installedSet.has(name)) {
+      activeSet.add(name);
+      touchToolchainStamp(stampsDir, name, nowMs);
+    }
+  }
+
+  if (ttlDays <= 0 || installed.length <= 1) {
+    // Still seed missing stamps so toolchains age predictably from first observation.
+    for (const name of installed) {
+      const sp = stampPathFor(stampsDir, name);
+      if (!fs.existsSync(sp)) {
+        try {
+          const st = fs.statSync(path.join(toolchainsDir, name));
+          touchToolchainStamp(stampsDir, name, st.mtimeMs);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return [];
+  }
+
+  const cutoff = nowMs - ttlDays * DAY_MS;
+  const candidates = [];
+
+  for (const name of installed) {
+    if (activeSet.has(name)) continue;
+    const dirPath = path.join(toolchainsDir, name);
+    const sp = stampPathFor(stampsDir, name);
+    let lastUsedMs;
+    if (fs.existsSync(sp)) {
+      try {
+        lastUsedMs = fs.statSync(sp).mtimeMs;
+      } catch {
+        continue;
+      }
+    } else {
+      // First time seeing this toolchain: seed stamp from directory mtime so freshly installed
+      // toolchains age from install time instead of being immediately removed.
+      try {
+        lastUsedMs = fs.statSync(dirPath).mtimeMs;
+        touchToolchainStamp(stampsDir, name, lastUsedMs);
+      } catch {
+        continue;
+      }
+    }
+    if (lastUsedMs < cutoff) {
+      candidates.push({ name, dirPath, sp, lastUsedMs });
+    }
+  }
+
+  // Sort oldest first and always preserve at least one installed toolchain.
+  candidates.sort((a, b) => a.lastUsedMs - b.lastUsedMs);
+  let remaining = installed.length;
+  const removed = [];
+  for (const c of candidates) {
+    if (remaining <= 1) break;
+    try {
+      fs.rmSync(c.dirPath, { recursive: true, force: true });
+      fs.rmSync(c.sp, { force: true });
+      removed.push(c.name);
+      remaining -= 1;
+    } catch {
+      // ignore
+    }
+  }
+  return removed;
+}
+
+/**
+ * Best-effort detection of active rustup and zig toolchains in the current job environment.
+ */
+export function detectActiveToolchains({
+  stickyDir,
+  workspace = process.cwd(),
+  home = os.homedir(),
+  env = process.env,
+} = {}) {
+  const rustup = [];
+  const zig = [];
+
+  const rustupHome = env.RUSTUP_HOME || (stickyDir ? path.join(stickyDir, "cache", "rustup") : "");
+  const cargoHome = env.CARGO_HOME || (stickyDir ? path.join(stickyDir, "cache", "cargo") : "");
+  const extraPath = [
+    cargoHome ? path.join(cargoHome, "bin") : "",
+    path.join(home, ".local", "bin"),
+    env.PATH ?? "",
+  ]
+    .filter(Boolean)
+    .join(path.delimiter);
+  const childEnv = {
+    ...env,
+    ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
+    ...(cargoHome ? { CARGO_HOME: cargoHome } : {}),
+    PATH: extraPath,
+  };
+
+  // Detect active rustup toolchain (honors rust-toolchain.toml in workspace).
+  const rRes = spawnSync("rustup", ["show", "active-toolchain"], {
+    cwd: fs.existsSync(workspace) ? workspace : undefined,
+    env: childEnv,
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  if (rRes.status === 0 && rRes.stdout) {
+    const first = rRes.stdout.trim().split(/\s+/)[0];
+    if (first) rustup.push(first);
+  }
+
+  // Detect active zig version from `zig version` and/or `~/.local/bin/zig` symlink target.
+  const zRes = spawnSync("zig", ["version"], {
+    cwd: fs.existsSync(workspace) ? workspace : undefined,
+    env: childEnv,
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  if (zRes.status === 0 && zRes.stdout) {
+    const ver = zRes.stdout.trim().split(/\s+/)[0];
+    if (ver) zig.push(ver);
+  }
+  try {
+    const zigLink = fs.readlinkSync(path.join(home, ".local", "bin", "zig"));
+    // Matches `.../zig/<version>/zig` or `.../zig/toolchains/<version>/zig`.
+    const parent = path.basename(path.dirname(zigLink));
+    if (parent && parent !== "zig" && !zig.includes(parent)) {
+      zig.push(parent);
+    }
+  } catch {
+    // no symlink
+  }
+
+  return { rustup, zig };
 }
 
 export function appendGithubFile(filePath, lines) {
