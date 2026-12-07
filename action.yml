@@ -1,0 +1,29 @@
+name: Homelab macOS Sticky Cache
+description: Maps language/tool caches and custom paths onto a macOS RunsOn-style sticky disk, with post-job TRIM pruning.
+inputs:
+  sticky_cache:
+    description: |
+      Newline-separated cache entries matching RunsOn's sticky_cache syntax.
+      Presets: rust (or cargo), rust-target (or cargo-target), rustup, zig, go, node (or npm), pnpm, bun, uv, python (or pip), homebrew (or brew), xcode (or spm).
+      Custom paths: custom,path=target,path=~/.cache/tool
+    required: false
+    default: ""
+  prune_incremental_days:
+    description: "Prune Cargo incremental session directories older than N days in the post step (0 disables)."
+    required: false
+    default: "3"
+  fail_if_unavailable:
+    description: "Fail the step if a sticky disk was requested by the job but failed to mount."
+    required: false
+    default: "false"
+outputs:
+  stickydisk_dir:
+    description: "Mounted sticky disk root directory (empty if inactive)."
+  stickydisk_name:
+    description: "Active sticky disk lineage name."
+  stickydisk_active:
+    description: "'true' when the sticky disk is active, 'false' when skipped."
+runs:
+  using: node20
+  main: main.mjs
+  post: post.mjs
