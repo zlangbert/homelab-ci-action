@@ -73,8 +73,8 @@ async function main() {
     console.log(`sticky env: ${k}=${v}`);
     return `${k}=${v}`;
   });
-  // For the `prune` action at the end of the job: nightly cargo marks each build unit it reuses
-  // (stable ignores the variable), and units unmarked since this moment went unused.
+  // For the post step: nightly cargo marks each build unit it reuses (stable ignores the
+  // variable), and units unmarked since this moment went unused.
   envLines.push("CARGO_UNSTABLE_MTIME_ON_USE=true", `HOMELAB_CI_JOB_START_MS=${Date.now()}`);
   appendGithubFile(process.env.GITHUB_ENV, envLines);
   appendGithubFile(process.env.GITHUB_PATH, plan.addPaths);

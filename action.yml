@@ -1,5 +1,5 @@
 name: Homelab macOS Sticky Cache
-description: Maps language/tool caches and custom paths onto a macOS RunsOn-style sticky disk, with post-job TRIM pruning.
+description: Maps language/tool caches and custom paths onto a macOS RunsOn-style sticky disk, and prunes what the job no longer uses in the post step.
 inputs:
   sticky_cache:
     description: |
@@ -12,6 +12,10 @@ inputs:
     description: "Prune Cargo incremental session directories older than N days in the post step (0 disables)."
     required: false
     default: "3"
+  prune_unused_cargo:
+    description: "After a job where every step passed, remove the Cargo build units and incremental directories the job's cargo commands didn't use (needs a nightly cargo; false disables)."
+    required: false
+    default: "true"
   toolchain_ttl_days:
     description: "Prune unused rustup and zig toolchains untouched for N days in the post step (0 disables)."
     required: false
@@ -24,6 +28,10 @@ inputs:
     description: "Fail the step if a sticky disk was requested by the job but failed to mount."
     required: false
     default: "false"
+  job_status:
+    description: "Leave unset. The post step reads the job's outcome from it, so it prunes unused build units only after a job that passed."
+    required: false
+    default: ${{ job.status }}
 outputs:
   stickydisk_dir:
     description: "Mounted sticky disk root directory (empty if inactive)."
@@ -32,6 +40,6 @@ outputs:
   stickydisk_active:
     description: "'true' when the sticky disk is active, 'false' when skipped."
 runs:
-  using: node20
+  using: node24
   main: main.mjs
   post: post.mjs

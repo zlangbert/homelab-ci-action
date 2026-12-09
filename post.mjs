@@ -4,6 +4,8 @@ import {
   collectCargoTargetDirs,
   detectActiveToolchains,
   pruneCargoIncremental,
+  pruneOrphanedIncremental,
+  pruneUnusedCargoUnits,
   pruneUnusedToolchains,
   readDiskUsage,
   runHighWaterCleanup,
@@ -16,6 +18,45 @@ function fmtUsage(u) {
   return `${u.usedPct.toFixed(1)}% (${(u.freeBytes / GIB).toFixed(1)} GiB free)`;
 }
 
+/**
+ * Removes the build units this job's cargo commands didn't use. Only after a job that passed: one
+ * that failed or was cancelled part way never reached some of the units it would have used.
+ */
+function pruneUnusedCargo(stickyDir, targetDirs) {
+  if (/^(false|0|off|no)$/i.test((process.env.INPUT_PRUNE_UNUSED_CARGO ?? "true").trim())) return;
+  const status = (process.env.INPUT_JOB_STATUS ?? "").trim();
+  if (status !== "success") {
+    console.log(`Job status is "${status || "unknown"}": kept all Cargo build units (unused ones are pruned after a job that passed).`);
+    return;
+  }
+  const since = Number(process.env.HOMELAB_CI_JOB_START_MS);
+  if (!Number.isFinite(since) || since <= 0) {
+    console.log("::warning::HOMELAB_CI_JOB_START_MS is not set, so unused Cargo build units can't be told apart. Nothing pruned.");
+    return;
+  }
+  const before = readDiskUsage(stickyDir);
+  let pruned = 0;
+  for (const dir of targetDirs) {
+    const res = pruneUnusedCargoUnits(dir, since);
+    if (res.kept + res.pruned === 0) continue;
+    if (!res.marked) {
+      console.log(
+        `${dir}: kept all ${res.kept} build units. None built before this job was marked as used, so either everything was built in this job or cargo isn't marking units (that needs a nightly toolchain).`,
+      );
+      continue;
+    }
+    let incremental = 0;
+    for (const [profileDir, liveCrates] of res.liveCrates) {
+      incremental += pruneOrphanedIncremental(profileDir, liveCrates);
+    }
+    pruned += res.pruned + incremental;
+    console.log(
+      `${dir}: kept ${res.kept} build units this job used, pruned ${res.pruned} it didn't and ${incremental} orphaned incremental director${incremental === 1 ? "y" : "ies"}.`,
+    );
+  }
+  if (pruned > 0) console.log(`Sticky disk: ${fmtUsage(before)} -> ${fmtUsage(readDiskUsage(stickyDir))}.`);
+}
+
 function main() {
   const stickyDir = process.env.RUNS_ON_STICKYDISK_DIR ?? "";
   if (!stickyDir || !fs.existsSync(stickyDir)) return;
@@ -26,7 +67,15 @@ function main() {
     workspace,
   });
 
-  // 1. Prune stale Cargo incremental session directories (never reused once superseded).
+  // 1. Prune the Cargo build units this job didn't use. First, so the valve below sees the result.
+  try {
+    pruneUnusedCargo(stickyDir, targetDirs);
+  } catch (err) {
+    // Housekeeping must not turn a green job red.
+    console.log(`::warning::pruning unused Cargo build units failed: ${err?.stack ?? err}`);
+  }
+
+  // 2. Prune stale Cargo incremental session directories (never reused once superseded).
   const incDays = Number.parseInt(process.env.INPUT_PRUNE_INCREMENTAL_DAYS ?? "3", 10);
   if (Number.isFinite(incDays) && incDays > 0) {
     let totalRemoved = 0;
@@ -40,7 +89,7 @@ function main() {
     }
   }
 
-  // 2. Stamp active toolchains and prune unused rustup/zig toolchains past TTL.
+  // 3. Stamp active toolchains and prune unused rustup/zig toolchains past TTL.
   const toolchainDays = Number.parseInt(process.env.INPUT_TOOLCHAIN_TTL_DAYS ?? "14", 10);
   if (Number.isFinite(toolchainDays) && toolchainDays > 0) {
     const active = detectActiveToolchains({ stickyDir, workspace });
@@ -78,7 +127,7 @@ function main() {
     }
   }
 
-  // 3. Tiered high-water mark safety valve to prevent ENOSPC and full-disk resets.
+  // 4. Tiered high-water mark safety valve to prevent ENOSPC and full-disk resets.
   const highWaterPct = Number.parseInt(process.env.INPUT_HIGH_WATER_PCT ?? "80", 10);
   if (Number.isFinite(highWaterPct) && highWaterPct > 0) {
     const res = runHighWaterCleanup({
