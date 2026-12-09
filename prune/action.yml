@@ -1,0 +1,5 @@
+name: Homelab macOS Sticky Cache Prune
+description: Removes the Cargo build units and incremental data this job didn't use from the sticky disk. Run it as the job's last step, after `zlangbert/homelab-ci-action`.
+runs:
+  using: node20
+  main: main.mjs

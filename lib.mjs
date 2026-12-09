@@ -350,6 +350,206 @@ export function pruneCargoIncremental(targetDir, maxAgeDays, nowMs = Date.now())
 }
 
 /**
+ * Finds Cargo profile directories under `targetDir` that hold build units: `<profile>` and
+ * `<triple>/<profile>`, each with a `build/` directory.
+ */
+export function findCargoProfileDirs(targetDir) {
+  const out = [];
+  const subdirs = (dir) => {
+    try {
+      return fs
+        .readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => path.join(dir, e.name));
+    } catch {
+      return [];
+    }
+  };
+  for (const lvl1 of subdirs(targetDir || "")) {
+    if (fs.existsSync(path.join(lvl1, "build"))) {
+      out.push(lvl1);
+      continue;
+    }
+    for (const lvl2 of subdirs(lvl1)) {
+      if (fs.existsSync(path.join(lvl2, "build"))) out.push(lvl2);
+    }
+  }
+  return out;
+}
+
+const FINGERPRINT_KINDS = [
+  "test-integration-test-",
+  "test-lib-",
+  "test-bin-",
+  "test-example-",
+  "test-bench-",
+  "lib-",
+  "bin-",
+  "example-",
+  "bench-",
+  "build-script-",
+];
+
+/**
+ * The rustc crate name a unit's `fingerprint/<kind>-<target>.json` compiles, or null for a unit
+ * that runs no compiler (`run-build-script-*`).
+ */
+export function crateNameOfFingerprint(jsonName) {
+  const base = jsonName.replace(/\.json$/, "");
+  if (base.startsWith("run-build-script-")) return null;
+  const kind = FINGERPRINT_KINDS.find((k) => base.startsWith(k));
+  return (kind ? base.slice(kind.length) : base).replaceAll("-", "_");
+}
+
+/**
+ * Removes the build units under `targetDir` that no cargo command has used since `sinceMs`.
+ *
+ * A unit is `<profile>/build/<package>/<hash>/` with a `fingerprint/` directory (the layout of
+ * cargo 1.100 and later). With `-Zmtime-on-use` cargo touches `fingerprint/<kind>-<target>` in
+ * each unit it finds fresh, so a unit with nothing there as new as `sinceMs` went unused.
+ *
+ * Without the flag, or on a stable toolchain that ignores it, no unit is ever marked and every
+ * unit built before `sinceMs` would look unused. So nothing is removed unless at least one unit
+ * built before `sinceMs` carries a mark from after it.
+ *
+ * Returns `{ marked, kept, pruned, liveCrates }`, where `liveCrates` maps each profile directory
+ * to how many of its kept units compile each crate name.
+ */
+export function pruneUnusedCargoUnits(targetDir, sinceMs) {
+  const result = { marked: false, kept: 0, pruned: 0, liveCrates: new Map() };
+  if (!targetDir || !Number.isFinite(sinceMs) || sinceMs <= 0) return result;
+
+  const unused = [];
+  for (const profileDir of findCargoProfileDirs(targetDir)) {
+    const crates = new Map();
+    result.liveCrates.set(profileDir, crates);
+    const buildDir = path.join(profileDir, "build");
+    let packages;
+    try {
+      packages = fs.readdirSync(buildDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const pkg of packages) {
+      if (!pkg.isDirectory()) continue;
+      let units;
+      try {
+        units = fs.readdirSync(path.join(buildDir, pkg.name), { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const unit of units) {
+        if (!unit.isDirectory()) continue;
+        const unitDir = path.join(buildDir, pkg.name, unit.name);
+        let files;
+        try {
+          files = fs.readdirSync(path.join(unitDir, "fingerprint"));
+        } catch {
+          continue; // not a unit cargo keeps a fingerprint for
+        }
+        let lastUsed = 0;
+        let built = 0;
+        const names = [];
+        for (const file of files) {
+          let mtime;
+          try {
+            mtime = fs.statSync(path.join(unitDir, "fingerprint", file)).mtimeMs;
+          } catch {
+            continue;
+          }
+          lastUsed = Math.max(lastUsed, mtime);
+          if (file.endsWith(".json")) {
+            built = Math.max(built, mtime);
+            names.push(file);
+          }
+        }
+        if (lastUsed < sinceMs) {
+          unused.push(unitDir);
+          continue;
+        }
+        if (built > 0 && built < sinceMs) result.marked = true;
+        result.kept += 1;
+        for (const name of names) {
+          const crate = crateNameOfFingerprint(name);
+          if (crate) crates.set(crate, (crates.get(crate) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  if (!result.marked) {
+    result.kept += unused.length;
+    return result;
+  }
+  for (const unitDir of unused) {
+    try {
+      fs.rmSync(unitDir, { recursive: true, force: true });
+      result.pruned += 1;
+    } catch {
+      result.kept += 1;
+      continue;
+    }
+    try {
+      fs.rmdirSync(path.dirname(unitDir)); // the package, once its last unit is gone
+    } catch {
+      // still has units
+    }
+  }
+  return result;
+}
+
+/**
+ * Removes the incremental compilation directories in `profileDir` that no kept unit can be using.
+ *
+ * rustc names them `<crate>-<hash>`, one per unit it compiles incrementally, and nothing ties the
+ * hash to cargo's unit. A unit that was superseded leaves its directory behind and never writes
+ * to it again, so of a crate's directories the most recently written belong to the live units:
+ * keep as many as `liveCrates` counts units for that crate, newest first.
+ */
+export function pruneOrphanedIncremental(profileDir, liveCrates) {
+  const incDir = path.join(profileDir, "incremental");
+  let entries;
+  try {
+    entries = fs.readdirSync(incDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const byCrate = new Map();
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dash = entry.name.lastIndexOf("-");
+    if (dash <= 0) continue;
+    const dir = path.join(incDir, entry.name);
+    let written;
+    try {
+      written = fs.statSync(dir).mtimeMs;
+      for (const session of fs.readdirSync(dir)) {
+        written = Math.max(written, fs.statSync(path.join(dir, session)).mtimeMs);
+      }
+    } catch {
+      continue;
+    }
+    const crate = entry.name.slice(0, dash);
+    if (!byCrate.has(crate)) byCrate.set(crate, []);
+    byCrate.get(crate).push({ dir, written });
+  }
+
+  let removed = 0;
+  for (const [crate, dirs] of byCrate) {
+    dirs.sort((a, b) => b.written - a.written);
+    for (const { dir } of dirs.slice(liveCrates.get(crate) ?? 0)) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // ignore race
+      }
+    }
+  }
+  return removed;
+}
+
+/**
  * Removes all Cargo `incremental/` directories under `targetDirs`.
  * Returns the number of `incremental` directories removed.
  */

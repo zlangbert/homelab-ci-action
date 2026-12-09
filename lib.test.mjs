@@ -6,10 +6,13 @@ import test from "node:test";
 
 import {
   collectCargoTargetDirs,
+  crateNameOfFingerprint,
   linkDir,
   parseStickyCache,
   planStickyMappings,
   pruneCargoIncremental,
+  pruneOrphanedIncremental,
+  pruneUnusedCargoUnits,
   pruneUnusedToolchains,
   runHighWaterCleanup,
   touchToolchainStamp,
@@ -255,4 +258,139 @@ test("runHighWaterCleanup clears target/ at Tier 3 while keeping toolchains inta
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// A build unit as cargo lays it out: `built` is when it was compiled, `used` when cargo last marked it.
+function makeUnit(profileDir, pkg, hash, kind, { built, used = built }) {
+  const unit = path.join(profileDir, "build", pkg, hash);
+  fs.mkdirSync(path.join(unit, "fingerprint"), { recursive: true });
+  fs.mkdirSync(path.join(unit, "out"), { recursive: true });
+  const json = path.join(unit, "fingerprint", `${kind}.json`);
+  const mark = path.join(unit, "fingerprint", kind);
+  fs.writeFileSync(json, "{}");
+  fs.writeFileSync(mark, "0123456789abcdef");
+  fs.writeFileSync(path.join(unit, "out", `lib${pkg}-${hash}.rlib`), "x");
+  fs.utimesSync(json, built / 1000, built / 1000);
+  fs.utimesSync(mark, used / 1000, used / 1000);
+  return unit;
+}
+
+test("pruneUnusedCargoUnits removes units unmarked since the job began, in both profile layouts", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-units-"));
+  try {
+    const start = Date.now() - 60_000;
+    const before = start - DAY_MS;
+    const during = start + 30_000;
+    const debug = path.join(tmp, "debug");
+    const release = path.join(tmp, "aarch64-apple-darwin", "release");
+
+    const reused = makeUnit(debug, "serde", "aaaa", "lib-serde", { built: before, used: during });
+    const rebuilt = makeUnit(debug, "hub", "bbbb", "lib-hub", { built: during });
+    const stale = makeUnit(debug, "hub", "cccc", "lib-hub", { built: before });
+    const stalePackage = makeUnit(debug, "ureq", "dddd", "lib-ureq", { built: before });
+    const nestedStale = makeUnit(release, "hub", "eeee", "test-lib-hub", { built: before });
+    const nestedReused = makeUnit(release, "hub", "ffff", "test-lib-hub", { built: before, used: during });
+    const noFingerprint = path.join(debug, "build", "hub", "9999", "out");
+    fs.mkdirSync(noFingerprint, { recursive: true });
+
+    const res = pruneUnusedCargoUnits(tmp, start);
+    assert.equal(res.marked, true);
+    assert.equal(res.pruned, 3);
+    assert.equal(res.kept, 3);
+    for (const kept of [reused, rebuilt, nestedReused, noFingerprint]) assert.equal(fs.existsSync(kept), true);
+    for (const gone of [stale, stalePackage, nestedStale]) assert.equal(fs.existsSync(gone), false);
+    assert.equal(fs.existsSync(path.dirname(stalePackage)), false);
+    assert.deepEqual([...res.liveCrates.get(debug)].sort(), [["hub", 1], ["serde", 1]]);
+    assert.deepEqual([...res.liveCrates.get(release)], [["hub", 1]]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("pruneUnusedCargoUnits removes nothing when cargo marked no unit built before the job", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-units-unmarked-"));
+  try {
+    const start = Date.now() - 60_000;
+    const debug = path.join(tmp, "debug");
+    // A stable toolchain: units are reused but never marked.
+    const old = makeUnit(debug, "serde", "aaaa", "lib-serde", { built: start - DAY_MS });
+    // A cold build: everything was compiled in this job.
+    const fresh = makeUnit(debug, "hub", "bbbb", "lib-hub", { built: start + 30_000 });
+
+    const res = pruneUnusedCargoUnits(tmp, start);
+    assert.deepEqual([res.marked, res.pruned, res.kept], [false, 0, 2]);
+    assert.equal(fs.existsSync(old), true);
+    assert.equal(fs.existsSync(fresh), true);
+    assert.equal(pruneUnusedCargoUnits(tmp, Number.NaN).pruned, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("pruneUnusedCargoUnits leaves the older deps/.fingerprint layout alone", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-units-old-"));
+  try {
+    const start = Date.now() - 60_000;
+    const old = (start - DAY_MS) / 1000;
+    const debug = path.join(tmp, "debug");
+    const files = [
+      path.join(debug, ".fingerprint", "serde-aaaa", "lib-serde.json"),
+      path.join(debug, "deps", "libserde-aaaa.rlib"),
+      // Build scripts' output: one level short of `build/<package>/<hash>/fingerprint`.
+      path.join(debug, "build", "serde-bbbb", "out", "generated.rs"),
+      path.join(debug, "build", "serde-cccc", "build-script-build"),
+    ];
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "x");
+      fs.utimesSync(file, old, old);
+    }
+    makeUnit(debug, "hub", "dddd", "lib-hub", { built: start - DAY_MS, used: start + 30_000 });
+
+    const res = pruneUnusedCargoUnits(tmp, start);
+    assert.deepEqual([res.marked, res.pruned], [true, 0]);
+    for (const file of files) assert.equal(fs.existsSync(file), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("pruneOrphanedIncremental keeps a crate's newest directories, one per live unit", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-inc-orphans-"));
+  try {
+    const now = Date.now();
+    const inc = (name, ageMin) => {
+      const dir = path.join(tmp, "incremental", name);
+      const session = path.join(dir, "s-abc-123");
+      fs.mkdirSync(session, { recursive: true });
+      const t = (now - ageMin * 60_000) / 1000;
+      fs.utimesSync(session, t, t);
+      fs.utimesSync(dir, t - 3600, t - 3600); // the directory itself is older than its last session
+      return dir;
+    };
+    const hubNew = inc("hub-aaa", 5);
+    const hubNewer = inc("hub-bbb", 1);
+    const hubOld = inc("hub-ccc", 600);
+    const hubOlder = inc("hub-ddd", 900);
+    const removedCrate = inc("ureq-eee", 2);
+    const underscored = inc("client_core-fff", 700);
+
+    const live = new Map([["hub", 2], ["client_core", 3]]);
+    assert.equal(pruneOrphanedIncremental(tmp, live), 3);
+    for (const kept of [hubNew, hubNewer, underscored]) assert.equal(fs.existsSync(kept), true);
+    for (const gone of [hubOld, hubOlder, removedCrate]) assert.equal(fs.existsSync(gone), false);
+    assert.equal(pruneOrphanedIncremental(path.join(tmp, "missing"), live), 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("crateNameOfFingerprint maps a unit's fingerprint to the crate rustc compiles", () => {
+  assert.equal(crateNameOfFingerprint("lib-client-core.json"), "client_core");
+  assert.equal(crateNameOfFingerprint("test-lib-hub.json"), "hub");
+  assert.equal(crateNameOfFingerprint("bin-speech-eval.json"), "speech_eval");
+  assert.equal(crateNameOfFingerprint("test-integration-test-paired_by_key.json"), "paired_by_key");
+  assert.equal(crateNameOfFingerprint("example-look.json"), "look");
+  assert.equal(crateNameOfFingerprint("build-script-build-script-build.json"), "build_script_build");
+  assert.equal(crateNameOfFingerprint("run-build-script-build-script-build.json"), null);
 });
