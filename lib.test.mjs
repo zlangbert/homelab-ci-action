@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import {
+  cargoMarksUnits,
   collectCargoTargetDirs,
   crateNameOfFingerprint,
+  isNightlyCargoVersion,
   linkDir,
   parseStickyCache,
   planStickyMappings,
@@ -14,6 +17,7 @@ import {
   pruneOrphanedIncremental,
   pruneUnusedCargoUnits,
   pruneUnusedToolchains,
+  resolveCargoPruneDirs,
   runHighWaterCleanup,
   touchToolchainStamp,
 } from "./lib.mjs";
@@ -393,4 +397,267 @@ test("crateNameOfFingerprint maps a unit's fingerprint to the crate rustc compil
   assert.equal(crateNameOfFingerprint("example-look.json"), "look");
   assert.equal(crateNameOfFingerprint("build-script-build-script-build.json"), "build_script_build");
   assert.equal(crateNameOfFingerprint("run-build-script-build-script-build.json"), null);
+});
+
+test("pruneUnusedCargoUnits with allowUnmarked prunes what a full rebuild superseded", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prune-rebuild-"));
+  try {
+    const start = Date.now() - 60_000;
+    const debug = path.join(tmp, "debug");
+    const build = () => ({
+      // A toolchain bump: every unit the job used was compiled in it, so none carries a mark.
+      old: makeUnit(debug, "serde", "aaaa", "lib-serde", { built: start - DAY_MS }),
+      oldPackage: makeUnit(debug, "ureq", "bbbb", "lib-ureq", { built: start - DAY_MS }),
+      fresh: makeUnit(debug, "serde", "cccc", "lib-serde", { built: start + 30_000 }),
+    });
+
+    let units = build();
+    const strict = pruneUnusedCargoUnits(tmp, start);
+    assert.deepEqual([strict.marked, strict.held, strict.pruned, strict.kept], [false, true, 0, 3]);
+    for (const unit of Object.values(units)) assert.equal(fs.existsSync(unit), true);
+
+    units = build();
+    const res = pruneUnusedCargoUnits(tmp, start, { allowUnmarked: true });
+    assert.deepEqual([res.marked, res.held, res.pruned, res.kept], [false, false, 2, 1]);
+    assert.equal(fs.existsSync(units.fresh), true);
+    assert.equal(fs.existsSync(units.old), false);
+    assert.equal(fs.existsSync(path.dirname(units.oldPackage)), false);
+    assert.deepEqual([...res.liveCrates.get(debug)], [["serde", 1]]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("pruneUnusedCargoUnits with allowUnmarked removes nothing when the job used no unit", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prune-untouched-"));
+  try {
+    const start = Date.now() - 60_000;
+    const debug = path.join(tmp, "debug");
+    // No cargo command ran against this directory, or all of them ran without marking.
+    const units = [
+      makeUnit(debug, "serde", "aaaa", "lib-serde", { built: start - DAY_MS }),
+      makeUnit(debug, "hub", "bbbb", "lib-hub", { built: start - 2 * DAY_MS, used: start - DAY_MS }),
+    ];
+    const res = pruneUnusedCargoUnits(tmp, start, { allowUnmarked: true });
+    assert.deepEqual([res.marked, res.held, res.pruned, res.kept], [false, true, 0, 2]);
+    for (const unit of units) assert.equal(fs.existsSync(unit), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("isNightlyCargoVersion accepts only a cargo that honors unstable flags", () => {
+  assert.equal(isNightlyCargoVersion("cargo 1.103.0-nightly (a1b2c3d4e 2026-12-01)\n"), true);
+  assert.equal(isNightlyCargoVersion("cargo 1.103.0-dev"), true);
+  assert.equal(isNightlyCargoVersion("cargo 1.101.0 (a1b2c3d4e 2026-10-20)"), false);
+  assert.equal(isNightlyCargoVersion("cargo 1.102.0-beta.3 (a1b2c3d4e 2026-11-20)"), false);
+  assert.equal(isNightlyCargoVersion("error: toolchain 'nightly' is not installed"), false);
+  assert.equal(isNightlyCargoVersion(""), false);
+  assert.equal(isNightlyCargoVersion(undefined), false);
+});
+
+test("cargoMarksUnits needs both the flag and a nightly cargo", () => {
+  const nightly = () => "cargo 1.103.0-nightly (a1b2c3d4e 2026-12-01)";
+  const stable = () => "cargo 1.101.0 (a1b2c3d4e 2026-10-20)";
+  const on = { CARGO_UNSTABLE_MTIME_ON_USE: "true" };
+
+  assert.equal(cargoMarksUnits({ env: on, readVersion: nightly }).marks, true);
+  assert.equal(cargoMarksUnits({ env: on, readVersion: stable }).marks, false);
+  assert.equal(cargoMarksUnits({ env: on, readVersion: () => "" }).marks, false);
+  assert.equal(
+    cargoMarksUnits({
+      env: on,
+      readVersion: () => {
+        throw new Error("spawn cargo ENOENT");
+      },
+    }).marks,
+    false,
+  );
+  // A job that turned the flag back off: cargo isn't asked.
+  for (const env of [{}, { CARGO_UNSTABLE_MTIME_ON_USE: "false" }, { CARGO_UNSTABLE_MTIME_ON_USE: "" }]) {
+    assert.equal(cargoMarksUnits({ env, readVersion: () => assert.fail("asked cargo") }).marks, false);
+  }
+
+  let seen;
+  cargoMarksUnits({ cwd: "/repo", env: on, readVersion: (opts) => ((seen = opts), "") });
+  assert.equal(seen.cwd, "/repo");
+});
+
+test("resolveCargoPruneDirs takes the input's lines, then cargo's environment, then target", () => {
+  const at = { workspace: path.resolve("/w/repo"), home: path.resolve("/home/ci") };
+  const under = (...parts) => path.join(at.workspace, ...parts);
+
+  assert.deepEqual(resolveCargoPruneDirs("", { ...at, env: {} }), [under("target")]);
+  assert.deepEqual(resolveCargoPruneDirs(undefined, { ...at, env: { CARGO_TARGET_DIR: "out" } }), [under("out")]);
+  assert.deepEqual(
+    resolveCargoPruneDirs("", { ...at, env: { CARGO_TARGET_DIR: "out", CARGO_BUILD_BUILD_DIR: "units" } }),
+    [under("units")],
+  );
+  assert.deepEqual(
+    resolveCargoPruneDirs("target/gpui-kit\r\n  # the kit\n\n~/shared-target\ntarget/gpui-kit\n", {
+      ...at,
+      env: { CARGO_TARGET_DIR: "ignored" },
+    }),
+    [under("target", "gpui-kit"), path.join(at.home, "shared-target")],
+  );
+  const absolute = path.resolve("/var/cache/target");
+  assert.deepEqual(resolveCargoPruneDirs(absolute, { ...at, env: {} }), [absolute]);
+});
+
+// Runs the prune action's pre or main step as the runner would, with a `cargo` on PATH that
+// reports `cargoVersion`.
+function runPruneAction(tmp, step, inputs, { cargoVersion = "cargo 1.103.0-nightly (a1b2c3d4e 2026-12-01)", env = {} } = {}) {
+  const bin = path.join(tmp, "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "cargo"), `#!/bin/sh\necho '${cargoVersion}'\n`, { mode: 0o755 });
+  const envFile = path.join(tmp, "github_env");
+  const outputFile = path.join(tmp, "github_output");
+  for (const file of [envFile, outputFile]) if (!fs.existsSync(file)) fs.writeFileSync(file, "");
+  const res = spawnSync(process.execPath, [path.join(import.meta.dirname, "prune", `${step}.mjs`)], {
+    encoding: "utf8",
+    env: {
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      GITHUB_WORKSPACE: tmp,
+      GITHUB_ENV: envFile,
+      GITHUB_OUTPUT: outputFile,
+      ...Object.fromEntries(Object.entries(inputs).map(([k, v]) => [`INPUT_${k.toUpperCase()}`, v])),
+      ...env,
+    },
+  });
+  return {
+    status: res.status,
+    log: res.stdout + res.stderr,
+    env: fs.readFileSync(envFile, "utf8"),
+    output: fs.readFileSync(outputFile, "utf8"),
+  };
+}
+
+const posixOnly = { skip: process.platform === "win32" && "the stand-in cargo is a shell script" };
+
+test("prune action: the pre step exports cargo's flag and the job start, and keeps an earlier start", posixOnly, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prune-action-start-"));
+  try {
+    const before = Date.now();
+    const first = runPruneAction(tmp, "pre", { tools: "cargo" });
+    assert.equal(first.status, 0, first.log);
+    const vars = Object.fromEntries(first.env.trim().split("\n").map((line) => line.split("=")));
+    assert.equal(vars.CARGO_UNSTABLE_MTIME_ON_USE, "true");
+    assert.ok(Number(vars.HOMELAB_CI_JOB_START_MS) >= before && Number(vars.HOMELAB_CI_JOB_START_MS) <= Date.now());
+
+    fs.writeFileSync(path.join(tmp, "github_env"), "");
+    const second = runPruneAction(tmp, "pre", {}, { env: { HOMELAB_CI_JOB_START_MS: "1765300000000" } });
+    assert.equal(second.status, 0, second.log);
+    assert.equal(second.env, "CARGO_UNSTABLE_MTIME_ON_USE=true\n");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("prune action: prunes a full rebuild's leftovers on nightly, and holds on stable", posixOnly, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prune-action-prune-"));
+  try {
+    const start = Date.now() - 60_000;
+    const debug = path.join(tmp, "target", "gpui-kit", "debug");
+    const build = () => ({
+      old: makeUnit(debug, "serde", "aaaa", "lib-serde", { built: start - DAY_MS }),
+      fresh: makeUnit(debug, "serde", "bbbb", "lib-serde", { built: start + 30_000 }),
+    });
+    const jobEnv = { HOMELAB_CI_JOB_START_MS: String(start), CARGO_UNSTABLE_MTIME_ON_USE: "true" };
+    const inputs = { tools: "cargo", target_dirs: "target/gpui-kit", job_status: "success" };
+
+    let units = build();
+    const stable = runPruneAction(tmp, "main", inputs, { cargoVersion: "cargo 1.101.0 (a1b2c3d4e 2026-10-20)", env: jobEnv });
+    assert.equal(stable.status, 0, stable.log);
+    assert.match(stable.output, /^kept=2\npruned=0\n$/);
+    assert.equal(fs.existsSync(units.old), true);
+
+    // The flag turned off after the start step: a nightly alone isn't enough.
+    const flagOff = runPruneAction(tmp, "main", inputs, { env: { ...jobEnv, CARGO_UNSTABLE_MTIME_ON_USE: "false" } });
+    assert.match(flagOff.output, /kept=2\npruned=0\n$/);
+
+    // A step failed and the prune step ran anyway.
+    const failed = runPruneAction(tmp, "main", { ...inputs, job_status: "failure" }, { env: jobEnv });
+    assert.equal(failed.status, 0, failed.log);
+    assert.match(failed.log, /Job status is "failure": kept all/);
+    assert.equal(fs.existsSync(units.old), true);
+
+    // The pre step didn't run.
+    const unstarted = runPruneAction(tmp, "main", inputs, { env: { CARGO_UNSTABLE_MTIME_ON_USE: "true" } });
+    assert.equal(unstarted.status, 0, unstarted.log);
+    assert.match(unstarted.log, /::warning::HOMELAB_CI_JOB_START_MS is not set/);
+    assert.equal(fs.existsSync(units.old), true);
+
+    fs.writeFileSync(path.join(tmp, "github_output"), "");
+    const nightly = runPruneAction(tmp, "main", inputs, { env: jobEnv });
+    assert.equal(nightly.status, 0, nightly.log);
+    assert.equal(nightly.output, "kept=1\npruned=1\n");
+    assert.match(nightly.log, /kept 1 build units this job used, pruned 1 it didn't/);
+    assert.equal(fs.existsSync(units.fresh), true);
+    assert.equal(fs.existsSync(units.old), false);
+
+    const missing = runPruneAction(tmp, "main", { ...inputs, target_dirs: "nowhere" }, { env: jobEnv });
+    assert.equal(missing.status, 0, missing.log);
+    assert.match(missing.log, /nowhere: no build units found/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("prune action: a mistake in the workflow fails the step, anything else only warns", posixOnly, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "prune-action-errors-"));
+  try {
+    const badTool = runPruneAction(tmp, "pre", { tools: "cargo, bazel" });
+    assert.equal(badTool.status, 1);
+    assert.match(badTool.log, /::error::unsupported tool "bazel"/);
+    assert.equal(badTool.env, "");
+
+    // GITHUB_ENV can't be written: the job goes on, and the prune step will find no job start.
+    const unwritable = runPruneAction(tmp, "pre", {}, { env: { GITHUB_ENV: tmp } });
+    assert.equal(unwritable.status, 0, unwritable.log);
+    assert.match(unwritable.log, /::warning::cache prune failed: .*EISDIR/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("sticky action: main exports the job start and post prunes only on a mark", posixOnly, () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-action-"));
+  try {
+    const run = (script, env) =>
+      spawnSync(process.execPath, [path.join(import.meta.dirname, script)], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, HOME: tmp, GITHUB_WORKSPACE: tmp, RUNS_ON_STICKYDISK_DIR: tmp, ...env },
+      });
+    const envFile = path.join(tmp, "github_env");
+    fs.writeFileSync(envFile, "");
+    const main = run("main.mjs", { GITHUB_ENV: envFile, GITHUB_OUTPUT: path.join(tmp, "github_output") });
+    assert.equal(main.status, 0, main.stderr);
+    assert.match(fs.readFileSync(envFile, "utf8"), /^CARGO_UNSTABLE_MTIME_ON_USE=true\nHOMELAB_CI_JOB_START_MS=\d+\n$/);
+
+    const start = Date.now() - 60_000;
+    const debug = path.join(tmp, "cache", "cargo-target", "debug");
+    const old = makeUnit(debug, "serde", "aaaa", "lib-serde", { built: start - DAY_MS });
+    makeUnit(debug, "serde", "bbbb", "lib-serde", { built: start + 30_000 });
+    const post = () =>
+      run("post.mjs", {
+        HOMELAB_CI_JOB_START_MS: String(start),
+        CARGO_UNSTABLE_MTIME_ON_USE: "true",
+        INPUT_JOB_STATUS: "success",
+        INPUT_TOOLCHAIN_TTL_DAYS: "0",
+        INPUT_HIGH_WATER_PCT: "0",
+      });
+
+    // A full rebuild: the sticky disk waits for a mark, whatever cargo is.
+    const held = post();
+    assert.equal(held.status, 0, held.stderr);
+    assert.match(held.stdout, /kept all 2 build units\. None built before this job was marked/);
+    assert.equal(fs.existsSync(old), true);
+
+    makeUnit(debug, "hub", "cccc", "lib-hub", { built: start - DAY_MS, used: start + 30_000 });
+    const pruned = post();
+    assert.match(pruned.stdout, /kept 2 build units this job used, pruned 1 it didn't and 0 orphaned incremental directories\.\nSticky disk: /);
+    assert.equal(fs.existsSync(old), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

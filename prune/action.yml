@@ -1,0 +1,24 @@
+name: Homelab CI Cache Prune
+description: Removes the Cargo build output a job didn't use, before actions/cache saves it. Runs on any runner.
+inputs:
+  tools:
+    description: "Tools to prune for. Supported: cargo."
+    required: false
+    default: cargo
+  target_dirs:
+    description: "Cargo target directories, one per line, relative to the workspace. Default: CARGO_TARGET_DIR, or target."
+    required: false
+    default: ""
+  job_status:
+    description: "Leave unset. Nothing is pruned unless the job is passing."
+    required: false
+    default: ${{ job.status }}
+outputs:
+  kept:
+    description: "Build units kept."
+  pruned:
+    description: "Build units removed."
+runs:
+  using: node24
+  pre: pre.mjs
+  main: main.mjs

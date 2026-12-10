@@ -1,4 +1,4 @@
-// Core logic for the macOS RunsOn-compatible sticky_cache action (zero external deps).
+// Core logic for the macOS RunsOn-compatible sticky_cache action and `prune/` (zero external deps).
 
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -6,10 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-/**
- * Parses `sticky_cache` input (one entry per non-empty, non-comment line).
- * Returns an array of `{ mode, paths }`.
- */
+/** Parses the `sticky_cache` input into `{ mode, paths }` entries, one per line. */
 export function parseStickyCache(input) {
   const entries = [];
   for (const rawLine of (input ?? "").split(/\r?\n/)) {
@@ -45,9 +42,7 @@ export function parseStickyCache(input) {
   return entries;
 }
 
-/**
- * Expands `~` and resolves relative paths against `workspace`.
- */
+/** Expands `~` and resolves relative paths against `workspace`. */
 export function resolveTargetPath(rawPath, { home = os.homedir(), workspace = process.cwd() } = {}) {
   if (rawPath === "~") return home;
   if (rawPath.startsWith("~/")) return path.join(home, rawPath.slice(2));
@@ -55,9 +50,7 @@ export function resolveTargetPath(rawPath, { home = os.homedir(), workspace = pr
   return path.resolve(workspace, rawPath);
 }
 
-/**
- * Deterministic, collision-free subdir name under `<stickyDir>/cache/custom/` for a custom path.
- */
+/** Subdirectory name under `<stickyDir>/cache/custom/` for a custom path. */
 export function customKeyFor(rawPath) {
   const slug = rawPath
     .replace(/^~\//, "home-")
@@ -68,10 +61,7 @@ export function customKeyFor(rawPath) {
   return `${slug || "path"}-${hash}`;
 }
 
-/**
- * Replaces `targetPath` with a symlink to `stickyTarget`, migrating any existing files that
- * don't already exist on the sticky disk.
- */
+/** Replaces `targetPath` with a symlink to `stickyTarget`, first moving over files the disk lacks. */
 export function linkDir(targetPath, stickyTarget) {
   fs.mkdirSync(stickyTarget, { recursive: true });
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
@@ -90,7 +80,6 @@ export function linkDir(targetPath, stickyTarget) {
       }
       fs.unlinkSync(targetPath);
     } else if (stat.isDirectory()) {
-      // Preserve any files created before this step if not already present on sticky disk.
       mergeMissing(targetPath, stickyTarget);
       fs.rmSync(targetPath, { recursive: true, force: true });
     } else {
@@ -115,14 +104,12 @@ function mergeMissing(srcDir, dstDir) {
   }
 }
 
-/**
- * Computes env exports, PATH additions, and directory symlinks for all requested `sticky_cache` entries.
- */
+/** The env exports, PATH additions and symlinks the `sticky_cache` entries ask for. */
 export function planStickyMappings(entries, stickyDir, { home = os.homedir(), workspace = process.cwd() } = {}) {
   const cacheRoot = path.join(stickyDir, "cache");
   const envs = {};
   const addPaths = [];
-  const links = []; // Array<[targetPath, stickyTarget]>
+  const links = []; // [targetPath, stickyTarget]
   const mkdirs = [cacheRoot];
 
   const addEnvDir = (key, rel) => {
@@ -221,10 +208,7 @@ export function planStickyMappings(entries, stickyDir, { home = os.homedir(), wo
 const GIB = 1024 ** 3;
 const DAY_MS = 86_400_000;
 
-/**
- * Finds Cargo `incremental` directories under `targetDir` (both `<profile>/incremental` and
- * `<triple>/<profile>/incremental`).
- */
+/** `<profile>/incremental` and `<triple>/<profile>/incremental` under `targetDir`. */
 export function findIncrementalDirs(targetDir) {
   const out = [];
   if (!targetDir || !fs.existsSync(targetDir)) return out;
@@ -259,16 +243,14 @@ export function findIncrementalDirs(targetDir) {
   return out;
 }
 
-/**
- * Collects existing Cargo `target/` directories associated with the sticky disk and workspace.
- */
+/** The Cargo target directories that exist on the sticky disk and in the workspace. */
 export function collectCargoTargetDirs(stickyDir, { cargoTargetDir = "", workspace = "" } = {}) {
   const raw = [];
   if (cargoTargetDir) raw.push(cargoTargetDir);
   if (stickyDir) raw.push(path.join(stickyDir, "cache", "cargo-target"));
   if (workspace) raw.push(path.join(workspace, "target"));
 
-  // Also discover `<stickyDir>/_work/<repo>/<repo>/target` when `:work` is enabled.
+  // `<stickyDir>/_work/<repo>/<repo>/target`, when the disk holds the checkout (`:work`).
   if (stickyDir) {
     const workDir = path.join(stickyDir, "_work");
     if (fs.existsSync(workDir)) {
@@ -283,7 +265,7 @@ export function collectCargoTargetDirs(stickyDir, { cargoTargetDir = "", workspa
           }
         }
       } catch {
-        // ignore unreadable dirs
+        // unreadable
       }
     }
   }
@@ -296,7 +278,7 @@ export function collectCargoTargetDirs(stickyDir, { cargoTargetDir = "", workspa
     try {
       resolved = fs.realpathSync(dir);
     } catch {
-      // fall back to raw path
+      // keep the raw path
     }
     if (!seen.has(resolved)) {
       seen.add(resolved);
@@ -306,10 +288,7 @@ export function collectCargoTargetDirs(stickyDir, { cargoTargetDir = "", workspa
   return result;
 }
 
-/**
- * Prunes Cargo incremental session subdirectories older than `maxAgeDays` under `targetDir`.
- * Returns the number of session directories removed.
- */
+/** Removes incremental session directories older than `maxAgeDays`. Returns how many. */
 export function pruneCargoIncremental(targetDir, maxAgeDays, nowMs = Date.now()) {
   if (!targetDir || maxAgeDays <= 0 || !fs.existsSync(targetDir)) return 0;
   const cutoff = nowMs - maxAgeDays * DAY_MS;
@@ -341,7 +320,7 @@ export function pruneCargoIncremental(targetDir, maxAgeDays, nowMs = Date.now())
             removed += 1;
           }
         } catch {
-          // ignore race
+          // gone already
         }
       }
     }
@@ -349,10 +328,7 @@ export function pruneCargoIncremental(targetDir, maxAgeDays, nowMs = Date.now())
   return removed;
 }
 
-/**
- * Finds Cargo profile directories under `targetDir` that hold build units: `<profile>` and
- * `<triple>/<profile>`, each with a `build/` directory.
- */
+/** `<profile>` and `<triple>/<profile>` under `targetDir` that have a `build/` directory. */
 export function findCargoProfileDirs(targetDir) {
   const out = [];
   const subdirs = (dir) => {
@@ -404,19 +380,16 @@ export function crateNameOfFingerprint(jsonName) {
 /**
  * Removes the build units under `targetDir` that no cargo command has used since `sinceMs`.
  *
- * A unit is `<profile>/build/<package>/<hash>/` with a `fingerprint/` directory (the layout of
- * cargo 1.100 and later). With `-Zmtime-on-use` cargo touches `fingerprint/<kind>-<target>` in
- * each unit it finds fresh, so a unit with nothing there as new as `sinceMs` went unused.
+ * A unit is `<profile>/build/<package>/<hash>/` (cargo 1.100 and later). With `-Zmtime-on-use`
+ * cargo touches `fingerprint/<kind>-<target>` in each unit it reuses. A stable cargo marks
+ * nothing, so nothing is removed unless a unit built before `sinceMs` carries a later mark or,
+ * with `allowUnmarked`, the job used at least one unit.
  *
- * Without the flag, or on a stable toolchain that ignores it, no unit is ever marked and every
- * unit built before `sinceMs` would look unused. So nothing is removed unless at least one unit
- * built before `sinceMs` carries a mark from after it.
- *
- * Returns `{ marked, kept, pruned, liveCrates }`, where `liveCrates` maps each profile directory
- * to how many of its kept units compile each crate name.
+ * `held`: nothing was removed for want of a mark. `liveCrates`: per profile directory, how many
+ * kept units compile each crate.
  */
-export function pruneUnusedCargoUnits(targetDir, sinceMs) {
-  const result = { marked: false, kept: 0, pruned: 0, liveCrates: new Map() };
+export function pruneUnusedCargoUnits(targetDir, sinceMs, { allowUnmarked = false } = {}) {
+  const result = { marked: false, held: false, kept: 0, pruned: 0, liveCrates: new Map() };
   if (!targetDir || !Number.isFinite(sinceMs) || sinceMs <= 0) return result;
 
   const unused = [];
@@ -477,7 +450,8 @@ export function pruneUnusedCargoUnits(targetDir, sinceMs) {
     }
   }
 
-  if (!result.marked) {
+  if (!result.marked && !(allowUnmarked && result.kept > 0)) {
+    result.held = true;
     result.kept += unused.length;
     return result;
   }
@@ -498,13 +472,106 @@ export function pruneUnusedCargoUnits(targetDir, sinceMs) {
   return result;
 }
 
+const JOB_START_VAR = "HOMELAB_CI_JOB_START_MS";
+
 /**
- * Removes the incremental compilation directories in `profileDir` that no kept unit can be using.
- *
- * rustc names them `<crate>-<hash>`, one per unit it compiles incrementally, and nothing ties the
- * hash to cargo's unit. A unit that was superseded leaves its directory behind and never writes
- * to it again, so of a crate's directories the most recently written belong to the live units:
- * keep as many as `liveCrates` counts units for that crate, newest first.
+ * Environment for the job's later steps: makes a nightly cargo mark the units it reuses, and
+ * records when the job began unless an earlier step already did.
+ */
+export function cargoStartEnv(env = process.env, nowMs = Date.now()) {
+  const lines = ["CARGO_UNSTABLE_MTIME_ON_USE=true"];
+  if (!(Number(env[JOB_START_VAR]) > 0)) lines.push(`${JOB_START_VAR}=${nowMs}`);
+  return lines;
+}
+
+/**
+ * Prunes the build units and incremental directories the job didn't use from `targetDirs`, and
+ * logs what it did. Only after a job that passed: one that failed part way never reached some of
+ * the units it would have used. Returns how many units it `kept` and `pruned`, and how many
+ * `incremental` directories it removed.
+ */
+export function pruneUnusedCargo(targetDirs, { allowUnmarked = false, env = process.env, log = console.log } = {}) {
+  const total = { kept: 0, pruned: 0, incremental: 0 };
+  const status = (env.INPUT_JOB_STATUS ?? "").trim();
+  if (status !== "success") {
+    log(`Job status is "${status || "unknown"}": kept all Cargo build units (unused ones are pruned after a job that passed).`);
+    return total;
+  }
+  const since = Number(env[JOB_START_VAR]);
+  if (!(since > 0)) {
+    log(`::warning::${JOB_START_VAR} is not set, so unused Cargo build units can't be told apart. Nothing pruned.`);
+    return total;
+  }
+  for (const dir of targetDirs) {
+    const res = pruneUnusedCargoUnits(dir, since, { allowUnmarked });
+    total.kept += res.kept;
+    total.pruned += res.pruned;
+    if (res.kept + res.pruned === 0) {
+      log(`${dir}: no build units found.`);
+    } else if (res.held) {
+      log(
+        allowUnmarked
+          ? `${dir}: kept all ${res.kept} build units. No cargo command has used them since the job began.`
+          : `${dir}: kept all ${res.kept} build units. None built before this job was marked as used, so either everything was built in this job or cargo isn't marking units (that needs a nightly toolchain).`,
+      );
+    } else {
+      let incremental = 0;
+      for (const [profileDir, liveCrates] of res.liveCrates) {
+        incremental += pruneOrphanedIncremental(profileDir, liveCrates);
+      }
+      total.incremental += incremental;
+      log(
+        `${dir}: kept ${res.kept} build units this job used, pruned ${res.pruned} it didn't and ${incremental} orphaned incremental director${incremental === 1 ? "y" : "ies"}.`,
+      );
+    }
+  }
+  return total;
+}
+
+/** Whether `cargo --version`'s output names a cargo that honors unstable flags. */
+export function isNightlyCargoVersion(versionOutput) {
+  return /^cargo \S+-(nightly|dev)\b/.test((versionOutput ?? "").trim());
+}
+
+/** `cargo --version` from `cwd`, where a `rust-toolchain.toml` applies. Empty if cargo won't run. */
+export function readCargoVersion({ cwd, env = process.env } = {}) {
+  const res = spawnSync("cargo", ["--version"], {
+    cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
+    env,
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  return res.status === 0 ? (res.stdout ?? "").trim() : "";
+}
+
+/** Whether cargo marks the units it reuses: the flag is on and cargo honors it. */
+export function cargoMarksUnits({ cwd, env = process.env, readVersion = readCargoVersion } = {}) {
+  if (!/^(true|1)$/i.test((env.CARGO_UNSTABLE_MTIME_ON_USE ?? "").trim())) return { marks: false, version: "" };
+  let version = "";
+  try {
+    version = readVersion({ cwd, env }) ?? "";
+  } catch {
+    // no cargo
+  }
+  return { marks: isNightlyCargoVersion(version), version };
+}
+
+/** The target directories to prune: `input`'s lines, else cargo's environment, else `target`. */
+export function resolveCargoPruneDirs(input, { env = process.env, workspace = process.cwd(), home = os.homedir() } = {}) {
+  let raw = (input ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
+  if (raw.length === 0) {
+    raw = [env.CARGO_BUILD_BUILD_DIR || env.CARGO_TARGET_DIR || env.CARGO_BUILD_TARGET_DIR || "target"];
+  }
+  return [...new Set(raw.map((dir) => resolveTargetPath(dir, { home, workspace })))];
+}
+
+/**
+ * Removes the `incremental/<crate>-<hash>` directories no kept unit can be using. Nothing ties the
+ * hash to cargo's unit, so of each crate's directories it keeps the most recently written, as
+ * many as `liveCrates` counts units.
  */
 export function pruneOrphanedIncremental(profileDir, liveCrates) {
   const incDir = path.join(profileDir, "incremental");
@@ -542,17 +609,13 @@ export function pruneOrphanedIncremental(profileDir, liveCrates) {
         fs.rmSync(dir, { recursive: true, force: true });
         removed += 1;
       } catch {
-        // ignore race
+        // gone already
       }
     }
   }
   return removed;
 }
 
-/**
- * Removes all Cargo `incremental/` directories under `targetDirs`.
- * Returns the number of `incremental` directories removed.
- */
 export function clearAllCargoIncremental(targetDirs) {
   let removed = 0;
   for (const dir of targetDirs) {
@@ -561,16 +624,13 @@ export function clearAllCargoIncremental(targetDirs) {
         fs.rmSync(incDir, { recursive: true, force: true });
         removed += 1;
       } catch {
-        // ignore race
+        // gone already
       }
     }
   }
   return removed;
 }
 
-/**
- * Returns disk usage statistics for `dir` via `statfsSync`.
- */
 export function readDiskUsage(dir, statfs = fs.statfsSync) {
   if (!dir || !fs.existsSync(dir)) return null;
   try {
@@ -587,14 +647,9 @@ export function readDiskUsage(dir, statfs = fs.statfsSync) {
 }
 
 /**
- * Tiered high-water mark safety valve for the sticky disk.
- *
- * Below `highWaterPct` (and above `minFreeBytes`), hot caches are left untouched.
- * Once triggered, sheds disposable caches cheapest-first until below `highWaterPct - 5`
- * (and `minFreeBytes`):
- *   Tier 1: all Cargo `target/<profile>/incremental` directories
- *   Tier 2: re-extractable/re-downloadable caches (cargo registry/src, zig cache, npm/pnpm/bun/uv/pip/homebrew/go/xcode, cargo registry/cache & git checkouts)
- *   Tier 3 (last resort, >= `criticalPct` or < `minFreeBytes`): Cargo `target/` directories
+ * Once usage passes `highWaterPct`, or free space drops under `minFreeBytes`, sheds caches
+ * cheapest-first until 5 points under it: incremental directories, then re-downloadable caches,
+ * then, at `criticalPct`, the target directories.
  */
 export function runHighWaterCleanup({
   stickyDir,
@@ -612,7 +667,7 @@ export function runHighWaterCleanup({
     return { triggered: false, initialUsage: null, finalUsage: null, actions: [] };
   }
 
-  // Only enforce the 16 GiB floor on disks >= 40 GiB so small sticky disks are governed by percentage.
+  // A small disk is governed by percentage alone.
   const effectiveMinFree = initialUsage.totalBytes >= 40 * GIB ? minFreeBytes : 0;
   const targetPct = Math.max(0, highWaterPct - 5);
 
@@ -630,7 +685,7 @@ export function runHighWaterCleanup({
   const actions = [];
   let usage = initialUsage;
 
-  // Tier 1: all Cargo incremental directories.
+  // Tier 1
   const incRemoved = clearAllCargoIncremental(targetDirs);
   if (incRemoved > 0) {
     actions.push(`cleared ${incRemoved} Cargo incremental dir(s)`);
@@ -640,7 +695,7 @@ export function runHighWaterCleanup({
     }
   }
 
-  // Tier 2: disposable caches from cheapest to most expensive to rebuild/re-fetch.
+  // Tier 2, cheapest to restore first
   const cacheRoot = path.join(stickyDir, "cache");
   const disposableCaches = [
     ["cargo/registry/src", path.join(cacheRoot, "cargo", "registry", "src")],
@@ -673,7 +728,7 @@ export function runHighWaterCleanup({
     }
   }
 
-  // Tier 3 (last resort): clear Cargo target/ so the next run takes one clean rebuild instead of ENOSPC.
+  // Tier 3: one clean rebuild beats ENOSPC.
   if (isCritical(usage)) {
     for (const dir of targetDirs) {
       if (!fs.existsSync(dir)) continue;
@@ -694,9 +749,6 @@ function stampPathFor(stampsDir, name) {
   return path.join(stampsDir, name.replaceAll("/", "_"));
 }
 
-/**
- * Touches a usage stamp file for a toolchain under `stampsDir`.
- */
 export function touchToolchainStamp(stampsDir, name, nowMs = Date.now()) {
   if (!stampsDir || !name) return;
   fs.mkdirSync(stampsDir, { recursive: true });
@@ -707,9 +759,8 @@ export function touchToolchainStamp(stampsDir, name, nowMs = Date.now()) {
 }
 
 /**
- * Touches stamps for active toolchains and prunes toolchains under `toolchainsDir` untouched
- * for more than `ttlDays`. Never deletes an active toolchain or the sole remaining toolchain.
- * Returns the list of pruned toolchain names.
+ * Stamps the active toolchains and removes those unstamped for `ttlDays`, never an active one or
+ * the last one. Returns the names removed.
  */
 export function pruneUnusedToolchains({
   toolchainsDir,
@@ -741,7 +792,7 @@ export function pruneUnusedToolchains({
   }
 
   if (ttlDays <= 0 || installed.length <= 1) {
-    // Still seed missing stamps so toolchains age predictably from first observation.
+    // Seed missing stamps, so a toolchain ages from when it was first seen.
     for (const name of installed) {
       const sp = stampPathFor(stampsDir, name);
       if (!fs.existsSync(sp)) {
@@ -771,8 +822,7 @@ export function pruneUnusedToolchains({
         continue;
       }
     } else {
-      // First time seeing this toolchain: seed stamp from directory mtime so freshly installed
-      // toolchains age from install time instead of being immediately removed.
+      // First seen: age it from its install time.
       try {
         lastUsedMs = fs.statSync(dirPath).mtimeMs;
         touchToolchainStamp(stampsDir, name, lastUsedMs);
@@ -785,7 +835,7 @@ export function pruneUnusedToolchains({
     }
   }
 
-  // Sort oldest first and always preserve at least one installed toolchain.
+  // Oldest first, always leaving one.
   candidates.sort((a, b) => a.lastUsedMs - b.lastUsedMs);
   let remaining = installed.length;
   const removed = [];
@@ -803,9 +853,7 @@ export function pruneUnusedToolchains({
   return removed;
 }
 
-/**
- * Best-effort detection of active rustup and zig toolchains in the current job environment.
- */
+/** The rustup and zig toolchains the job is using, as far as can be told. */
 export function detectActiveToolchains({
   stickyDir,
   workspace = process.cwd(),
@@ -831,7 +879,7 @@ export function detectActiveToolchains({
     PATH: extraPath,
   };
 
-  // Detect active rustup toolchain (honors rust-toolchain.toml in workspace).
+  // From the workspace, so that rust-toolchain.toml applies.
   const rRes = spawnSync("rustup", ["show", "active-toolchain"], {
     cwd: fs.existsSync(workspace) ? workspace : undefined,
     env: childEnv,
@@ -843,7 +891,6 @@ export function detectActiveToolchains({
     if (first) rustup.push(first);
   }
 
-  // Detect active zig version from `zig version` and/or `~/.local/bin/zig` symlink target.
   const zRes = spawnSync("zig", ["version"], {
     cwd: fs.existsSync(workspace) ? workspace : undefined,
     env: childEnv,

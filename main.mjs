@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   appendGithubFile,
+  cargoStartEnv,
   detectActiveToolchains,
   linkDir,
   parseStickyCache,
@@ -27,7 +28,7 @@ async function main() {
   const unavailableFile = process.env.RUNS_ON_STICKYDISK_UNAVAILABLE_FILE ?? "";
   const failIfUnavailable = (process.env.INPUT_FAIL_IF_UNAVAILABLE ?? "false").toLowerCase() === "true";
 
-  // Graceful no-op on GitHub-hosted or non-sticky runners (matches runs-on/action@v2).
+  // No sticky disk, as on GitHub's runners: do nothing, like runs-on/action@v2.
   if (!stickyDir) {
     console.log("RUNS_ON_STICKYDISK_DIR is not set; skipping sticky_cache setup.");
     setOutput("stickydisk_dir", "");
@@ -73,13 +74,10 @@ async function main() {
     console.log(`sticky env: ${k}=${v}`);
     return `${k}=${v}`;
   });
-  // For the post step: nightly cargo marks each build unit it reuses (stable ignores the
-  // variable), and units unmarked since this moment went unused.
-  envLines.push("CARGO_UNSTABLE_MTIME_ON_USE=true", `HOMELAB_CI_JOB_START_MS=${Date.now()}`);
+  envLines.push(...cargoStartEnv());
   appendGithubFile(process.env.GITHUB_ENV, envLines);
   appendGithubFile(process.env.GITHUB_PATH, plan.addPaths);
 
-  // Best-effort stamp for any already-installed active toolchains at job start.
   const active = detectActiveToolchains({
     stickyDir,
     workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
