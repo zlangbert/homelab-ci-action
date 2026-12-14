@@ -6,6 +6,7 @@ inputs:
       Newline-separated cache entries matching RunsOn's sticky_cache syntax.
       Presets: rust (or cargo), rust-target (or cargo-target), rustup, zig, go, node (or npm), pnpm, bun, uv, python (or pip), homebrew (or brew), xcode (or spm).
       Custom paths: custom,path=target,path=~/.cache/tool
+      Versioned installs: custom,path=~/.local/share/sdk,version=1.2.3
     required: false
     default: ""
   prune_incremental_days:
@@ -17,7 +18,7 @@ inputs:
     required: false
     default: "true"
   toolchain_ttl_days:
-    description: "Prune unused rustup and zig toolchains untouched for N days in the post step (0 disables)."
+    description: "Prune rustup, zig and versioned custom installs unused for N days in the post step (0 disables)."
     required: false
     default: "14"
   high_water_pct:

@@ -31,9 +31,34 @@ jobs:
 | `sticky_cache` | `""` | One per line: `rust`/`cargo`, `rust-target`/`cargo-target`, `rustup`, `zig`, `go`, `node`/`npm`, `pnpm`, `bun`, `uv`, `python`/`pip`, `homebrew`/`brew`, `xcode`/`spm`, or `custom,path=...`. |
 | `prune_unused_cargo` | `"true"` | After a job that passed, remove the Cargo build units it didn't use. See [below](#unused-cargo-build-units). |
 | `prune_incremental_days` | `"3"` | Remove Cargo incremental session directories older than N days. `0` disables. |
-| `toolchain_ttl_days` | `"14"` | Remove `rustup` and `zig` toolchains unused for N days, never the active or last one. `0` disables. |
+| `toolchain_ttl_days` | `"14"` | Remove `rustup`, `zig` and versioned custom installs unused for N days, keeping the active and last versions. `0` disables. |
 | `high_water_pct` | `"80"` | Past this disk usage, shed caches cheapest-first: incremental directories, then re-downloadable caches, then (at 90%, or under 16 GiB free) `target/`. `0` disables. |
 | `fail_if_unavailable` | `"false"` | Fail the step if the job's sticky disk didn't mount. |
+
+### Versioned custom paths
+
+Give a tool a stable install path and pass its exact version to both the cache and the installer. For example,
+after resolving the .NET SDK version in a step named `sdk`:
+
+```yaml
+- uses: zlangbert/homelab-ci-action@v1
+  with:
+    sticky_cache: |
+      custom, path=~/.local/share/dotnet, version=${{ steps.sdk.outputs.version }}
+- uses: actions/setup-dotnet@v6
+  env:
+    DOTNET_INSTALL_DIR: ~/.local/share/dotnet
+  with:
+    dotnet-version: ${{ steps.sdk.outputs.version }}
+    check-latest: false
+```
+
+Each version gets a separate directory on the disk. Switching back reuses the earlier install until the post step
+prunes it under `toolchain_ttl_days`. A range such as `10.0.x` would keep all patches together. Paths without
+`version=` keep their existing cache and are exempt from this cleanup.
+
+One version applies to every path on its line. Start it with a letter or digit and use only ASCII letters, digits,
+dots, underscores, plus signs and hyphens.
 
 ### Unused Cargo build units
 

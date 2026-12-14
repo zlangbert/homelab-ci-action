@@ -69,6 +69,9 @@ async function main() {
     linkDir(target, sticky);
     console.log(`sticky link: ${target} -> ${sticky}`);
   }
+  if (plan.customToolchains.length) {
+    appendGithubFile(process.env.GITHUB_STATE, [`customToolchains=${JSON.stringify(plan.customToolchains)}`]);
+  }
 
   const envLines = Object.entries(plan.envs).map(([k, v]) => {
     console.log(`sticky env: ${k}=${v}`);

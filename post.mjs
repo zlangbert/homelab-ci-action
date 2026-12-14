@@ -92,6 +92,18 @@ function main() {
         `Pruned ${removedZig.length} unused zig toolchain(s) older than ${toolchainDays}d: ${removedZig.join(", ")}`,
       );
     }
+
+    for (const { key, version } of JSON.parse(process.env.STATE_customToolchains ?? "[]")) {
+      const removed = pruneUnusedToolchains({
+        toolchainsDir: path.join(stickyDir, "cache", "custom-versions", key),
+        stampsDir: path.join(stampsRoot, "custom", key),
+        activeNames: [version],
+        ttlDays: toolchainDays,
+      });
+      if (removed.length > 0) {
+        console.log(`Pruned unused versions of ${key} older than ${toolchainDays}d: ${removed.join(", ")}`);
+      }
+    }
   }
 
   const highWaterPct = Number.parseInt(process.env.INPUT_HIGH_WATER_PCT ?? "80", 10);

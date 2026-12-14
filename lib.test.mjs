@@ -52,6 +52,24 @@ test("parseStickyCache handles presets, comments, and custom paths", () => {
   ]);
 });
 
+test("a custom version selects one directory under each path's versioned cache", () => {
+  const plan = (line) => planStickyMappings(parseStickyCache(line), "/disk", { home: "/home" }).links;
+  const plain = plan("custom,path=~/sdk")[0][1];
+  const [sdk, tools] = plan("custom, path=~/sdk, path=~/tools, version=1.2.3");
+  assert.equal(sdk[0], "/home/sdk");
+  assert.equal(path.basename(sdk[1]), "1.2.3");
+  assert.notEqual(path.dirname(sdk[1]), plain);
+  assert.notEqual(path.dirname(sdk[1]), path.dirname(tools[1]));
+  assert.deepEqual(plan("custom,version=1.2.3,path=~/sdk")[0], sdk);
+  assert.notEqual(plan("custom,path=~/sdk,version=1.2.4")[0][1], sdk[1]);
+});
+
+test("a cache version must be a single non-hidden directory name", () => {
+  for (const version of ["", ".", "..", ".private", "../escape", "a/b", "/root", "a\\b", "a,version=b"]) {
+    assert.throws(() => parseStickyCache(`custom,path=~/sdk,version=${version}`), /version/);
+  }
+});
+
 test("planStickyMappings produces expected links and env vars", () => {
   const entries = parseStickyCache("rust\nrustup\nzig\nhomebrew\ncustom,path=target");
   const plan = planStickyMappings(entries, "/Volumes/Sticky", {
@@ -618,6 +636,53 @@ test("prune action: a mistake in the workflow fails the step, anything else only
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("sticky action reuses custom versions and retires only the unused ones", posixOnly, (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-versions-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const sdk = path.join(tmp, "sdk");
+  const run = (script, env) => {
+    const result = spawnSync(process.execPath, [path.join(import.meta.dirname, script)], {
+      encoding: "utf8",
+      env: {
+        HOME: tmp, GITHUB_WORKSPACE: tmp, RUNS_ON_STICKYDISK_DIR: tmp,
+        INPUT_HIGH_WATER_PCT: "0", INPUT_PRUNE_UNUSED_CARGO: "false", ...env,
+      },
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  };
+  const job = (version, days = "14") => {
+    const state = path.join(tmp, "state");
+    fs.writeFileSync(state, "");
+    const inputs = { INPUT_STICKY_CACHE: `custom,path=~/sdk,version=${version}`, INPUT_TOOLCHAIN_TTL_DAYS: days };
+    run("main.mjs", { ...inputs, GITHUB_STATE: state });
+    const saved = {};
+    for (const line of fs.readFileSync(state, "utf8").trim().split("\n")) {
+      const [key, value] = line.split("=");
+      saved[`STATE_${key}`] = value;
+    }
+    run("post.mjs", { ...inputs, ...saved });
+    return fs.realpathSync(sdk);
+  };
+
+  const first = job("1.0");
+  fs.writeFileSync(path.join(sdk, "tool"), "1.0");
+  const second = job("2.0");
+  assert.equal(fs.existsSync(path.join(sdk, "tool")), false);
+  assert.equal(job("1.0"), first);
+  assert.equal(fs.readFileSync(path.join(sdk, "tool"), "utf8"), "1.0");
+
+  const old = new Date(Date.now() - 30 * DAY_MS);
+  const stamps = path.join(tmp, "cache", ".toolchain-stamps");
+  for (const name of fs.readdirSync(stamps, { recursive: true })) {
+    fs.utimesSync(path.join(stamps, name), old, old);
+  }
+  job("1.0", "0");
+  assert.ok(fs.existsSync(second));
+  job("1.0");
+  assert.ok(fs.existsSync(first));
+  assert.ok(!fs.existsSync(second));
 });
 
 test("sticky action: main exports the job start and post prunes only on a mark", posixOnly, () => {

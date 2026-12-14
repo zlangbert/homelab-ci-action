@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-/** Parses the `sticky_cache` input into `{ mode, paths }` entries, one per line. */
+/** Parses one cache per line. A version applies to all custom paths on its line. */
 export function parseStickyCache(input) {
   const entries = [];
   for (const rawLine of (input ?? "").split(/\r?\n/)) {
@@ -19,19 +19,27 @@ export function parseStickyCache(input) {
       .filter(Boolean);
     const mode = parts[0].toLowerCase();
     if (mode === "custom") {
-      const paths = [];
+      const entry = { mode, paths: [] };
       for (const p of parts.slice(1)) {
+        if (p.toLowerCase().startsWith("version=")) {
+          const version = p.slice(8).trim();
+          if (entry.version || !/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(version)) {
+            throw new Error(`expected one version with no path separators in ${JSON.stringify(line)}`);
+          }
+          entry.version = version;
+          continue;
+        }
         if (!p.toLowerCase().startsWith("path=")) {
-          throw new Error(`custom entry expects path=..., got ${JSON.stringify(p)}`);
+          throw new Error(`custom entry expects path=... or version=..., got ${JSON.stringify(p)}`);
         }
         const val = p.slice(5).trim();
         if (!val) throw new Error(`empty path= in ${JSON.stringify(line)}`);
-        paths.push(val);
+        entry.paths.push(val);
       }
-      if (paths.length === 0) {
+      if (entry.paths.length === 0) {
         throw new Error(`custom entry requires at least one path=: ${JSON.stringify(line)}`);
       }
-      entries.push({ mode: "custom", paths });
+      entries.push(entry);
     } else {
       if (parts.length > 1) {
         throw new Error(`unexpected extra options on preset ${JSON.stringify(line)}`);
@@ -111,6 +119,7 @@ export function planStickyMappings(entries, stickyDir, { home = os.homedir(), wo
   const addPaths = [];
   const links = []; // [targetPath, stickyTarget]
   const mkdirs = [cacheRoot];
+  const customToolchains = [];
 
   const addEnvDir = (key, rel) => {
     const dir = path.join(cacheRoot, rel);
@@ -192,8 +201,15 @@ export function planStickyMappings(entries, stickyDir, { home = os.homedir(), wo
       case "custom": {
         for (const raw of entry.paths) {
           const target = resolveTargetPath(raw, { home, workspace });
-          const sticky = path.join(cacheRoot, "custom", customKeyFor(raw));
-          links.push([target, sticky]);
+          const key = customKeyFor(raw);
+          if (entry.version) {
+            // Keep versions apart from the unversioned cache, whose subdirectories belong to the tool.
+            const toolchainsDir = path.join(cacheRoot, "custom-versions", key);
+            links.push([target, path.join(toolchainsDir, entry.version)]);
+            customToolchains.push({ key, version: entry.version });
+          } else {
+            links.push([target, path.join(cacheRoot, "custom", key)]);
+          }
         }
         break;
       }
@@ -202,7 +218,7 @@ export function planStickyMappings(entries, stickyDir, { home = os.homedir(), wo
     }
   }
 
-  return { mkdirs, envs, addPaths, links };
+  return { mkdirs, envs, addPaths, links, customToolchains };
 }
 
 const GIB = 1024 ** 3;
