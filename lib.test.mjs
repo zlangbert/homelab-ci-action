@@ -11,6 +11,7 @@ import {
   crateNameOfFingerprint,
   isNightlyCargoVersion,
   linkDir,
+  parseIncrementalDirName,
   parseStickyCache,
   planStickyMappings,
   pruneCargoIncremental,
@@ -402,6 +403,71 @@ test("pruneOrphanedIncremental keeps a crate's newest directories, one per live 
     for (const kept of [hubNew, hubNewer, underscored]) assert.equal(fs.existsSync(kept), true);
     for (const gone of [hubOld, hubOlder, removedCrate]) assert.equal(fs.existsSync(gone), false);
     assert.equal(pruneOrphanedIncremental(path.join(tmp, "missing"), live), 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseIncrementalDirName parses legacy, -main, and -lto rustc incremental directory names", () => {
+  assert.deepEqual(parseIncrementalDirName("hub-08i3p3sl6x12f"), { crate: "hub", hash: "08i3p3sl6x12f" });
+  assert.deepEqual(parseIncrementalDirName("client_core-0zloxd9iwj26o-main"), { crate: "client_core", hash: "0zloxd9iwj26o" });
+  assert.deepEqual(parseIncrementalDirName("client_core-0zloxd9iwj26o-lto"), { crate: "client_core", hash: "0zloxd9iwj26o" });
+  assert.deepEqual(parseIncrementalDirName("my_crate-abc123-thin-lto"), { crate: "my_crate", hash: "abc123" });
+  for (const invalid of ["", "nohyphen", "-leading", "trailing-", "crate--main", "crate-hash-"]) {
+    assert.equal(parseIncrementalDirName(invalid), null);
+  }
+});
+
+test("pruneOrphanedIncremental handles nightly -main and -lto sibling directories and lock-only zombies", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-inc-nightly-"));
+  try {
+    const now = Date.now();
+    const inc = (name, ageMin) => {
+      const dir = path.join(tmp, "incremental", name);
+      const session = path.join(dir, "s-hpaj85t2lu-1cv9upm-final");
+      fs.mkdirSync(session, { recursive: true });
+      const t = (now - ageMin * 60_000) / 1000;
+      fs.utimesSync(session, t, t);
+      fs.utimesSync(dir, t - 3600, t - 3600);
+      return dir;
+    };
+
+    // Crate `desktop` has 2 live units: lib (0hz3... -main only) and bin (0zlo... -main + -lto).
+    // Plus 1 stale bin unit (old1... -main + -lto) and 1 legacy pre-2026-12-12 zombie dir with
+    // only a .lock file whose directory mtime was bumped to `now` when its session was deleted.
+    const libMain = inc("desktop-0hz3h2y9u2tra-main", 10);
+    const binMain = inc("desktop-0zloxd9iwj26o-main", 5);
+    const binLto = inc("desktop-0zloxd9iwj26o-lto", 4);
+    const staleBinMain = inc("desktop-old1111111111-main", 600);
+    const staleBinLto = inc("desktop-old1111111111-lto", 599);
+    const legacyZombie = path.join(tmp, "incremental", "desktop-legacy0000000");
+    fs.mkdirSync(legacyZombie, { recursive: true });
+    fs.writeFileSync(path.join(legacyZombie, "s-hp3wdgpg2d-0yzer9j.lock"), "");
+    const futureSec = (now + 60_000) / 1000;
+    fs.utimesSync(legacyZombie, futureSec, futureSec);
+
+    // Crate `client_core` has 1 live unit (-main) and 1 legacy <crate>-<hash> dir with a session.
+    const coreMain = inc("client_core-1mosst2tj19gp-main", 2);
+    const coreLegacy = inc("client_core-0qkh6gq0kz0qo", 300);
+
+    // Removed crate `ureq` has both -main and -lto dirs; both must be pruned.
+    const removedMain = inc("ureq-2z3ai4o1yhyuz-main", 1);
+    const removedLto = inc("ureq-2z3ai4o1yhyuz-lto", 1);
+
+    // Unrelated directory with no hyphen is left untouched.
+    const unrelated = path.join(tmp, "incremental", "notes");
+    fs.mkdirSync(unrelated, { recursive: true });
+
+    const live = new Map([["desktop", 2], ["client_core", 1]]);
+    const removed = pruneOrphanedIncremental(tmp, live);
+    assert.equal(removed, 6);
+
+    for (const kept of [libMain, binMain, binLto, coreMain, unrelated]) {
+      assert.equal(fs.existsSync(kept), true, `expected kept: ${path.basename(kept)}`);
+    }
+    for (const gone of [staleBinMain, staleBinLto, legacyZombie, coreLegacy, removedMain, removedLto]) {
+      assert.equal(fs.existsSync(gone), false, `expected pruned: ${path.basename(gone)}`);
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

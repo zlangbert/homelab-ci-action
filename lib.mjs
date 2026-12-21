@@ -585,9 +585,27 @@ export function resolveCargoPruneDirs(input, { env = process.env, workspace = pr
 }
 
 /**
- * Removes the `incremental/<crate>-<hash>` directories no kept unit can be using. Nothing ties the
- * hash to cargo's unit, so of each crate's directories it keeps the most recently written, as
- * many as `liveCrates` counts units.
+ * Parses a rustc incremental directory name (`<crate>-<hash>`, `<crate>-<hash>-main`,
+ * `<crate>-<hash>-lto`, …) into its crate name and per-unit hash. Rust crate names cannot
+ * contain `-`, so the first hyphen always ends the crate name and the next segment is the hash.
+ */
+export function parseIncrementalDirName(name) {
+  const firstDash = name.indexOf("-");
+  if (firstDash <= 0) return null;
+  const crate = name.slice(0, firstDash);
+  const rest = name.slice(firstDash + 1);
+  if (!rest) return null;
+  const secondDash = rest.indexOf("-");
+  const hash = secondDash === -1 ? rest : rest.slice(0, secondDash);
+  if (!hash) return null;
+  if (secondDash !== -1 && secondDash === rest.length - 1) return null;
+  return { crate, hash };
+}
+
+/**
+ * Removes the `incremental/<crate>-<hash>` (and `-main`/`-lto` sibling) directories no kept unit
+ * can be using. Nothing ties the hash to cargo's unit, so of each crate's `<crate>-<hash>` unit
+ * groups it keeps the most recently written, as many as `liveCrates` counts units.
  */
 export function pruneOrphanedIncremental(profileDir, liveCrates) {
   const incDir = path.join(profileDir, "incremental");
@@ -600,32 +618,53 @@ export function pruneOrphanedIncremental(profileDir, liveCrates) {
   const byCrate = new Map();
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const dash = entry.name.lastIndexOf("-");
-    if (dash <= 0) continue;
+    const parsed = parseIncrementalDirName(entry.name);
+    if (!parsed) continue;
     const dir = path.join(incDir, entry.name);
-    let written;
+    let hasSession = false;
+    let written = 0;
     try {
-      written = fs.statSync(dir).mtimeMs;
-      for (const session of fs.readdirSync(dir)) {
-        written = Math.max(written, fs.statSync(path.join(dir, session)).mtimeMs);
+      for (const child of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!child.isDirectory()) continue;
+        hasSession = true;
+        written = Math.max(written, fs.statSync(path.join(dir, child.name)).mtimeMs);
+      }
+      if (!hasSession) {
+        written = fs.statSync(dir).mtimeMs;
       }
     } catch {
       continue;
     }
-    const crate = entry.name.slice(0, dash);
-    if (!byCrate.has(crate)) byCrate.set(crate, []);
-    byCrate.get(crate).push({ dir, written });
+    let units = byCrate.get(parsed.crate);
+    if (!units) {
+      units = new Map();
+      byCrate.set(parsed.crate, units);
+    }
+    let unit = units.get(parsed.hash);
+    if (!unit) {
+      unit = { dirs: [], hasSession: false, written: -Infinity };
+      units.set(parsed.hash, unit);
+    }
+    unit.dirs.push(dir);
+    if (hasSession && !unit.hasSession) {
+      unit.hasSession = true;
+      unit.written = written;
+    } else if (hasSession === unit.hasSession) {
+      unit.written = Math.max(unit.written, written);
+    }
   }
 
   let removed = 0;
-  for (const [crate, dirs] of byCrate) {
-    dirs.sort((a, b) => b.written - a.written);
-    for (const { dir } of dirs.slice(liveCrates.get(crate) ?? 0)) {
-      try {
-        fs.rmSync(dir, { recursive: true, force: true });
-        removed += 1;
-      } catch {
-        // gone already
+  for (const [crate, units] of byCrate) {
+    const sorted = [...units.values()].sort((a, b) => Number(b.hasSession) - Number(a.hasSession) || b.written - a.written);
+    for (const unit of sorted.slice(liveCrates.get(crate) ?? 0)) {
+      for (const dir of unit.dirs) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+          removed += 1;
+        } catch {
+          // gone already
+        }
       }
     }
   }
