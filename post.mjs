@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  cargoMarksUnits,
   collectCargoTargetDirs,
   detectActiveToolchains,
   pruneCargoIncremental,
   pruneUnusedCargo,
   pruneUnusedToolchains,
   readDiskUsage,
+  reconcileActiveRustToolchain,
   runHighWaterCleanup,
 } from "./lib.mjs";
 
@@ -17,10 +19,14 @@ function fmtUsage(u) {
   return `${u.usedPct.toFixed(1)}% (${(u.freeBytes / GIB).toFixed(1)} GiB free)`;
 }
 
-function pruneUnusedCargoOnDisk(stickyDir, targetDirs) {
+function pruneUnusedCargoOnDisk(stickyDir, targetDirs, workspace) {
   if (/^(false|0|off|no)$/i.test((process.env.INPUT_PRUNE_UNUSED_CARGO ?? "true").trim())) return;
+  const { marks, version } = cargoMarksUnits({ cwd: workspace });
+  if (!marks && version) {
+    console.log(`${version} (not marking units: pruning only where a reused unit carries a mark)`);
+  }
   const before = readDiskUsage(stickyDir);
-  const res = pruneUnusedCargo(targetDirs);
+  const res = pruneUnusedCargo(targetDirs, { allowUnmarked: marks });
   if (res.pruned + res.incremental > 0) {
     console.log(`Sticky disk: ${fmtUsage(before)} -> ${fmtUsage(readDiskUsage(stickyDir))}.`);
   }
@@ -38,7 +44,7 @@ function main() {
 
   // First, so the high-water valve below sees the result.
   try {
-    pruneUnusedCargoOnDisk(stickyDir, targetDirs);
+    pruneUnusedCargoOnDisk(stickyDir, targetDirs, workspace);
   } catch (err) {
     // Housekeeping must not turn a green job red.
     console.log(`::warning::pruning unused Cargo build units failed: ${err?.stack ?? err}`);
@@ -58,8 +64,15 @@ function main() {
   }
 
   const toolchainDays = Number.parseInt(process.env.INPUT_TOOLCHAIN_TTL_DAYS ?? "14", 10);
+  const active = detectActiveToolchains({ stickyDir, workspace });
+  if (active.rustup.length > 0) {
+    reconcileActiveRustToolchain({
+      stickyDir,
+      activeToolchain: active.rustup[0],
+      clearOnChange: false,
+    });
+  }
   if (Number.isFinite(toolchainDays) && toolchainDays > 0) {
-    const active = detectActiveToolchains({ stickyDir, workspace });
     const stampsRoot = path.join(stickyDir, "cache", ".toolchain-stamps");
 
     const rustupHome = process.env.RUSTUP_HOME || path.join(stickyDir, "cache", "rustup");
@@ -73,12 +86,6 @@ function main() {
       console.log(
         `Pruned ${removedRust.length} unused rustup toolchain(s) older than ${toolchainDays}d: ${removedRust.join(", ")}`,
       );
-      // A retired rustc's artifacts are never read again.
-      for (const dir of targetDirs) {
-        if (!fs.existsSync(dir)) continue;
-        fs.rmSync(dir, { recursive: true, force: true });
-        console.log(`Cleared ${dir} after rustup toolchain pruning to drop retired compiler artifacts.`);
-      }
     }
 
     const removedZig = pruneUnusedToolchains({

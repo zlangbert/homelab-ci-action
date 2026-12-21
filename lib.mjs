@@ -304,7 +304,11 @@ export function collectCargoTargetDirs(stickyDir, { cargoTargetDir = "", workspa
   return result;
 }
 
-/** Removes incremental session directories older than `maxAgeDays`. Returns how many. */
+/**
+ * Removes incremental session directories older than `maxAgeDays`, along with their matching
+ * `.lock` files and any `<crate>-<hash>` directories left without sessions. Returns how many
+ * session directories were removed.
+ */
 export function pruneCargoIncremental(targetDir, maxAgeDays, nowMs = Date.now()) {
   if (!targetDir || maxAgeDays <= 0 || !fs.existsSync(targetDir)) return 0;
   const cutoff = nowMs - maxAgeDays * DAY_MS;
@@ -320,23 +324,54 @@ export function pruneCargoIncremental(targetDir, maxAgeDays, nowMs = Date.now())
     for (const crateDir of crateDirs) {
       if (!crateDir.isDirectory()) continue;
       const cratePath = path.join(incDir, crateDir.name);
-      let sessions;
+      let entries;
       try {
-        sessions = fs.readdirSync(cratePath, { withFileTypes: true });
+        entries = fs.readdirSync(cratePath, { withFileTypes: true });
       } catch {
         continue;
       }
-      for (const session of sessions) {
-        if (!session.isDirectory()) continue;
-        const sessionPath = path.join(cratePath, session.name);
+      let liveSessions = 0;
+      const lockFiles = [];
+      for (const entry of entries) {
+        const entryPath = path.join(cratePath, entry.name);
+        if (entry.isDirectory()) {
+          try {
+            const st = fs.statSync(entryPath);
+            if (st.mtimeMs < cutoff) {
+              fs.rmSync(entryPath, { recursive: true, force: true });
+              removed += 1;
+              const lockPrefix = entry.name.replace(/-(final|working)$/, "");
+              try {
+                fs.rmSync(path.join(cratePath, `${lockPrefix}.lock`), { force: true });
+              } catch {
+                // ignore
+              }
+            } else {
+              liveSessions += 1;
+            }
+          } catch {
+            // gone already
+          }
+        } else if (entry.name.endsWith(".lock")) {
+          lockFiles.push(entryPath);
+        }
+      }
+      if (liveSessions === 0) {
+        for (const lockPath of lockFiles) {
+          try {
+            if (fs.statSync(lockPath).mtimeMs < cutoff) {
+              fs.rmSync(lockPath, { force: true });
+            }
+          } catch {
+            // gone already
+          }
+        }
         try {
-          const st = fs.statSync(sessionPath);
-          if (st.mtimeMs < cutoff) {
-            fs.rmSync(sessionPath, { recursive: true, force: true });
-            removed += 1;
+          if (fs.readdirSync(cratePath).length === 0) {
+            fs.rmdirSync(cratePath);
           }
         } catch {
-          // gone already
+          // ignore
         }
       }
     }
@@ -686,6 +721,124 @@ export function clearAllCargoIncremental(targetDirs) {
   return removed;
 }
 
+const COMPILER_ARTIFACT_SUBDIRS = ["build", "deps", ".fingerprint", "incremental"];
+
+/**
+ * Removes Cargo's compiler output (`build`, `deps`, `.fingerprint`, `incremental`) inside each
+ * profile under `targetDirs`, leaving non-compiler caches such as `target/tmp/` intact.
+ */
+export function clearCargoCompilerArtifacts(targetDirs) {
+  let removed = 0;
+  const subdirs = (dir) => {
+    try {
+      return fs
+        .readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isDirectory())
+        .map((e) => path.join(dir, e.name));
+    } catch {
+      return [];
+    }
+  };
+  const hasArtifacts = (profileDir) =>
+    COMPILER_ARTIFACT_SUBDIRS.some((name) => fs.existsSync(path.join(profileDir, name)));
+  const clearProfile = (profileDir) => {
+    for (const name of COMPILER_ARTIFACT_SUBDIRS) {
+      const p = path.join(profileDir, name);
+      if (!fs.existsSync(p)) continue;
+      try {
+        fs.rmSync(p, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // ignore
+      }
+    }
+  };
+  for (const dir of targetDirs) {
+    if (!dir || !fs.existsSync(dir)) continue;
+    for (const lvl1 of subdirs(dir)) {
+      if (hasArtifacts(lvl1)) {
+        clearProfile(lvl1);
+        continue;
+      }
+      for (const lvl2 of subdirs(lvl1)) {
+        if (hasArtifacts(lvl2)) clearProfile(lvl2);
+      }
+    }
+  }
+  return removed;
+}
+
+/** Reads the channel from `rust-toolchain.toml` or `rust-toolchain` in `workspace`, if present. */
+export function readRustToolchainChannel(workspace) {
+  if (!workspace) return "";
+  for (const file of ["rust-toolchain.toml", "rust-toolchain"]) {
+    const p = path.join(workspace, file);
+    let content;
+    try {
+      content = fs.readFileSync(p, "utf8");
+    } catch {
+      continue;
+    }
+    const tomlMatch = content.match(/^\s*channel\s*=\s*["']([^"']+)["']/m);
+    if (tomlMatch) return tomlMatch[1].trim();
+    if (file === "rust-toolchain") {
+      const line = content
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .find((l) => l && !l.startsWith("#") && !l.startsWith("["));
+      if (line) return line;
+    }
+  }
+  return "";
+}
+
+/** Whether two rustup toolchain identifiers refer to the same channel (with or without host triple). */
+export function sameRustToolchain(a, b) {
+  if (!a || !b) return true;
+  if (a === b) return true;
+  return a.startsWith(`${b}-`) || b.startsWith(`${a}-`);
+}
+
+function activeRustToolchainStampPath(stickyDir) {
+  return path.join(stickyDir, "cache", ".toolchain-stamps", "rustup-active");
+}
+
+/**
+ * Records the active rustup toolchain on the sticky disk. When `clearOnChange` is true and the
+ * toolchain differs from the previously recorded one, clears dead Cargo compiler output before the
+ * build starts so a toolchain bump doesn't double-buffer `target/` on disk.
+ */
+export function reconcileActiveRustToolchain({
+  stickyDir,
+  targetDirs = [],
+  activeToolchain = "",
+  clearOnChange = true,
+} = {}) {
+  const current = (activeToolchain ?? "").trim();
+  if (!stickyDir || !current) {
+    return { changed: false, previous: "", current, cleared: 0 };
+  }
+  const stampPath = activeRustToolchainStampPath(stickyDir);
+  let previous = "";
+  try {
+    previous = fs.readFileSync(stampPath, "utf8").trim();
+  } catch {
+    // first run
+  }
+  const changed = Boolean(previous && !sameRustToolchain(previous, current));
+  let cleared = 0;
+  if (changed && clearOnChange) {
+    cleared = clearCargoCompilerArtifacts(targetDirs);
+  }
+  try {
+    fs.mkdirSync(path.dirname(stampPath), { recursive: true });
+    fs.writeFileSync(stampPath, `${current}\n`, "utf8");
+  } catch {
+    // ignore
+  }
+  return { changed, previous, current, cleared };
+}
+
 export function readDiskUsage(dir, statfs = fs.statfsSync) {
   if (!dir || !fs.existsSync(dir)) return null;
   try {
@@ -704,14 +857,15 @@ export function readDiskUsage(dir, statfs = fs.statfsSync) {
 /**
  * Once usage passes `highWaterPct`, or free space drops under `minFreeBytes`, sheds caches
  * cheapest-first until 5 points under it: incremental directories, then re-downloadable caches,
- * then, at `criticalPct`, the target directories.
+ * then (when `allowTier3` is true) at `criticalPct`, the target directories.
  */
 export function runHighWaterCleanup({
   stickyDir,
   targetDirs = [],
   highWaterPct = 80,
   criticalPct = 90,
-  minFreeBytes = 16 * GIB,
+  minFreeBytes = 20 * GIB,
+  allowTier3 = true,
   statfs = fs.statfsSync,
 }) {
   if (!stickyDir || highWaterPct <= 0) {
@@ -784,7 +938,7 @@ export function runHighWaterCleanup({
   }
 
   // Tier 3: one clean rebuild beats ENOSPC.
-  if (isCritical(usage)) {
+  if (allowTier3 && isCritical(usage)) {
     for (const dir of targetDirs) {
       if (!fs.existsSync(dir)) continue;
       try {
@@ -929,12 +1083,13 @@ export function detectActiveToolchains({
     .join(path.delimiter);
   const childEnv = {
     ...env,
+    RUSTUP_AUTO_INSTALL: "0",
     ...(rustupHome ? { RUSTUP_HOME: rustupHome } : {}),
     ...(cargoHome ? { CARGO_HOME: cargoHome } : {}),
     PATH: extraPath,
   };
 
-  // From the workspace, so that rust-toolchain.toml applies.
+  // From the workspace, so that rust-toolchain.toml applies without triggering a download.
   const rRes = spawnSync("rustup", ["show", "active-toolchain"], {
     cwd: fs.existsSync(workspace) ? workspace : undefined,
     env: childEnv,
@@ -944,6 +1099,10 @@ export function detectActiveToolchains({
   if (rRes.status === 0 && rRes.stdout) {
     const first = rRes.stdout.trim().split(/\s+/)[0];
     if (first) rustup.push(first);
+  } else {
+    const uninstalled = (rRes.stderr ?? "").match(/override toolchain '([^']+)' is not installed/);
+    const fallback = uninstalled?.[1] || (env.RUSTUP_TOOLCHAIN ?? "").trim() || readRustToolchainChannel(workspace);
+    if (fallback) rustup.push(fallback);
   }
 
   const zRes = spawnSync("zig", ["version"], {

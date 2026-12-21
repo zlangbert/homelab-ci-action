@@ -7,6 +7,7 @@ import test from "node:test";
 
 import {
   cargoMarksUnits,
+  clearCargoCompilerArtifacts,
   collectCargoTargetDirs,
   crateNameOfFingerprint,
   isNightlyCargoVersion,
@@ -18,8 +19,11 @@ import {
   pruneOrphanedIncremental,
   pruneUnusedCargoUnits,
   pruneUnusedToolchains,
+  readRustToolchainChannel,
+  reconcileActiveRustToolchain,
   resolveCargoPruneDirs,
   runHighWaterCleanup,
+  sameRustToolchain,
   touchToolchainStamp,
 } from "./lib.mjs";
 
@@ -111,22 +115,35 @@ test("linkDir migrates existing files without overwriting sticky copies", () => 
 test("pruneCargoIncremental deletes stale sessions across direct and target-triple profiles", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-prune-"));
   try {
-    const stale = path.join(tmp, "debug", "incremental", "my_crate-abc", "s-old");
-    const fresh = path.join(tmp, "debug", "incremental", "my_crate-abc", "s-new");
-    const nestedStale = path.join(tmp, "aarch64-apple-darwin", "release", "incremental", "c-1", "s-old");
+    const stale = path.join(tmp, "debug", "incremental", "my_crate-abc", "s-old-final");
+    const staleLock = path.join(tmp, "debug", "incremental", "my_crate-abc", "s-old.lock");
+    const fresh = path.join(tmp, "debug", "incremental", "my_crate-abc", "s-new-final");
+    const freshLock = path.join(tmp, "debug", "incremental", "my_crate-abc", "s-new.lock");
+    const nestedCrate = path.join(tmp, "aarch64-apple-darwin", "release", "incremental", "c-1-main");
+    const nestedStale = path.join(nestedCrate, "s-old-final");
+    const nestedLock = path.join(nestedCrate, "s-old.lock");
+    const zombieCrate = path.join(tmp, "debug", "incremental", "zombie-xyz");
+    const zombieLock = path.join(zombieCrate, "s-ancient.lock");
     fs.mkdirSync(stale, { recursive: true });
     fs.mkdirSync(fresh, { recursive: true });
     fs.mkdirSync(nestedStale, { recursive: true });
+    fs.mkdirSync(zombieCrate, { recursive: true });
+    for (const f of [staleLock, freshLock, nestedLock, zombieLock]) fs.writeFileSync(f, "");
     const now = Date.now();
     const tenDaysAgo = (now - 10 * DAY_MS) / 1000;
-    fs.utimesSync(stale, tenDaysAgo, tenDaysAgo);
-    fs.utimesSync(nestedStale, tenDaysAgo, tenDaysAgo);
+    for (const p of [stale, staleLock, nestedStale, nestedLock, zombieLock]) {
+      fs.utimesSync(p, tenDaysAgo, tenDaysAgo);
+    }
 
     const removed = pruneCargoIncremental(tmp, 3, now);
     assert.equal(removed, 2);
     assert.equal(fs.existsSync(stale), false);
+    assert.equal(fs.existsSync(staleLock), false);
     assert.equal(fs.existsSync(nestedStale), false);
+    assert.equal(fs.existsSync(nestedCrate), false);
+    assert.equal(fs.existsSync(zombieCrate), false);
     assert.equal(fs.existsSync(fresh), true);
+    assert.equal(fs.existsSync(freshLock), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -278,6 +295,95 @@ test("runHighWaterCleanup clears target/ at Tier 3 while keeping toolchains inta
     assert.equal(fs.existsSync(target), false);
     assert.equal(fs.existsSync(rustup), true, "must never delete toolchains in high-water valve");
     assert.ok(res.finalUsage.usedPct < 50);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runHighWaterCleanup with allowTier3=false never deletes target/", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-hwm-pre-"));
+  try {
+    const target = path.join(tmp, "_work", "r", "r", "target");
+    const build = path.join(target, "debug", "build", "hub");
+    const inc = path.join(target, "debug", "incremental", "hub-abc-main");
+    const regSrc = path.join(tmp, "cache", "cargo", "registry", "src");
+    for (const d of [build, inc, regSrc]) fs.mkdirSync(d, { recursive: true });
+
+    const statfs = () => {
+      let freeGiB = 6; // 92.5% used on 80 GiB
+      if (!fs.existsSync(path.join(target, "debug", "incremental"))) freeGiB += 2;
+      if (!fs.existsSync(regSrc)) freeGiB += 2;
+      return fakeStatfs(80, { value: freeGiB })();
+    };
+
+    const res = runHighWaterCleanup({
+      stickyDir: tmp,
+      targetDirs: [target],
+      highWaterPct: 70,
+      criticalPct: 90,
+      allowTier3: false,
+      statfs,
+    });
+    assert.equal(res.triggered, true);
+    assert.equal(fs.existsSync(inc), false);
+    assert.equal(fs.existsSync(regSrc), false);
+    assert.equal(fs.existsSync(build), true, "pre-job cleanup must not wipe target/build");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("rust toolchain change detection clears dead compiler artifacts while keeping target/tmp", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-tc-change-"));
+  try {
+    assert.equal(sameRustToolchain("nightly-2026-12-12-aarch64-apple-darwin", "nightly-2026-12-12"), true);
+    assert.equal(sameRustToolchain("nightly-2026-12-12", "nightly-2026-12-12-aarch64-apple-darwin"), true);
+    assert.equal(sameRustToolchain("nightly-2026-12-05-aarch64-apple-darwin", "nightly-2026-12-12"), false);
+    assert.equal(sameRustToolchain("1.88.0-aarch64-apple-darwin", "1.89.0"), false);
+
+    const ws = path.join(tmp, "repo");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.writeFileSync(path.join(ws, "rust-toolchain.toml"), '[toolchain]\nchannel = "nightly-2026-12-12"\n');
+    assert.equal(readRustToolchainChannel(ws), "nightly-2026-12-12");
+
+    const target = path.join(ws, "target");
+    const buildDir = path.join(target, "debug", "build", "hub", "aaaa");
+    const incDir = path.join(target, "debug", "incremental", "hub-abc-main");
+    const nestedBuild = path.join(target, "aarch64-apple-darwin", "release", "deps");
+    const tmpAsset = path.join(target, "tmp", "chrome-for-testing", "chrome");
+    for (const d of [buildDir, incDir, nestedBuild, path.dirname(tmpAsset)]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(tmpAsset, "binary");
+
+    // First run records the toolchain without clearing.
+    const first = reconcileActiveRustToolchain({
+      stickyDir: tmp,
+      targetDirs: [target],
+      activeToolchain: "nightly-2026-12-05-aarch64-apple-darwin",
+    });
+    assert.equal(first.changed, false);
+    assert.equal(fs.existsSync(buildDir), true);
+
+    // Matching short channel name does not clear.
+    const same = reconcileActiveRustToolchain({
+      stickyDir: tmp,
+      targetDirs: [target],
+      activeToolchain: "nightly-2026-12-05",
+    });
+    assert.equal(same.changed, false);
+    assert.equal(fs.existsSync(buildDir), true);
+
+    // Bumping to a new nightly clears compiler artifacts but preserves target/tmp.
+    const bumped = reconcileActiveRustToolchain({
+      stickyDir: tmp,
+      targetDirs: [target],
+      activeToolchain: "nightly-2026-12-12",
+    });
+    assert.equal(bumped.changed, true);
+    assert.equal(bumped.cleared, 3);
+    assert.equal(fs.existsSync(buildDir), false);
+    assert.equal(fs.existsSync(incDir), false);
+    assert.equal(fs.existsSync(nestedBuild), false);
+    assert.equal(fs.existsSync(tmpAsset), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -751,43 +857,87 @@ test("sticky action reuses custom versions and retires only the unused ones", po
   assert.ok(!fs.existsSync(second));
 });
 
-test("sticky action: main exports the job start and post prunes only on a mark", posixOnly, () => {
+test("sticky action: main exports the job start, clears on toolchain bump, and post prunes full rebuilds on nightly", posixOnly, () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-action-"));
   try {
+    const bin = path.join(tmp, "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    const setCargo = (version) =>
+      fs.writeFileSync(path.join(bin, "cargo"), `#!/bin/sh\necho '${version}'\n`, { mode: 0o755 });
     const run = (script, env) =>
       spawnSync(process.execPath, [path.join(import.meta.dirname, script)], {
         encoding: "utf8",
-        env: { PATH: process.env.PATH, HOME: tmp, GITHUB_WORKSPACE: tmp, RUNS_ON_STICKYDISK_DIR: tmp, ...env },
+        env: {
+          PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+          HOME: tmp,
+          GITHUB_WORKSPACE: tmp,
+          RUNS_ON_STICKYDISK_DIR: tmp,
+          INPUT_HIGH_WATER_PCT: "0",
+          ...env,
+        },
       });
     const envFile = path.join(tmp, "github_env");
     fs.writeFileSync(envFile, "");
+    fs.writeFileSync(path.join(tmp, "rust-toolchain.toml"), '[toolchain]\nchannel = "nightly-2026-12-05"\n');
     const main = run("main.mjs", { GITHUB_ENV: envFile, GITHUB_OUTPUT: path.join(tmp, "github_output") });
     assert.equal(main.status, 0, main.stderr);
     assert.match(fs.readFileSync(envFile, "utf8"), /^CARGO_UNSTABLE_MTIME_ON_USE=true\nHOMELAB_CI_JOB_START_MS=\d+\n$/);
 
     const start = Date.now() - 60_000;
-    const debug = path.join(tmp, "cache", "cargo-target", "debug");
+    const targetDir = path.join(tmp, "cache", "cargo-target");
+    const debug = path.join(targetDir, "debug");
+    const tmpAsset = path.join(targetDir, "tmp", "chrome");
+    fs.mkdirSync(path.dirname(tmpAsset), { recursive: true });
+    fs.writeFileSync(tmpAsset, "keep");
     const old = makeUnit(debug, "serde", "aaaa", "lib-serde", { built: start - DAY_MS });
-    makeUnit(debug, "serde", "bbbb", "lib-serde", { built: start + 30_000 });
-    const post = () =>
+    const fresh = makeUnit(debug, "serde", "bbbb", "lib-serde", { built: start + 30_000 });
+    const post = (extra = {}) =>
       run("post.mjs", {
         HOMELAB_CI_JOB_START_MS: String(start),
         CARGO_UNSTABLE_MTIME_ON_USE: "true",
         INPUT_JOB_STATUS: "success",
         INPUT_TOOLCHAIN_TTL_DAYS: "0",
         INPUT_HIGH_WATER_PCT: "0",
+        ...extra,
       });
 
-    // A full rebuild: the sticky disk waits for a mark, whatever cargo is.
+    // Stable cargo without a reuse mark: holds all units.
+    setCargo("cargo 1.101.0 (a1b2c3d4e 2026-10-20)");
     const held = post();
     assert.equal(held.status, 0, held.stderr);
     assert.match(held.stdout, /kept all 2 build units\. None built before this job was marked/);
     assert.equal(fs.existsSync(old), true);
 
-    makeUnit(debug, "hub", "cccc", "lib-hub", { built: start - DAY_MS, used: start + 30_000 });
+    // Nightly cargo after a full rebuild (no reuse mark): prunes superseded units on the first green run.
+    setCargo("cargo 1.103.0-nightly (a1b2c3d4e 2026-12-12)");
     const pruned = post();
-    assert.match(pruned.stdout, /kept 2 build units this job used, pruned 1 it didn't and 0 orphaned incremental directories\.\nSticky disk: /);
+    assert.equal(pruned.status, 0, pruned.stderr);
+    assert.match(pruned.stdout, /kept 1 build units this job used, pruned 1 it didn't and 0 orphaned incremental directories\.\nSticky disk: /);
     assert.equal(fs.existsSync(old), false);
+    assert.equal(fs.existsSync(fresh), true);
+
+    // Expiring an old rustup toolchain removes only the toolchain dir, not target/.
+    const tcDir = path.join(tmp, "cache", "rustup", "toolchains");
+    const oldTc = path.join(tcDir, "nightly-2026-11-01-aarch64-apple-darwin");
+    const curTc = path.join(tcDir, "nightly-2026-12-05-aarch64-apple-darwin");
+    fs.mkdirSync(oldTc, { recursive: true });
+    fs.mkdirSync(curTc, { recursive: true });
+    touchToolchainStamp(path.join(tmp, "cache", ".toolchain-stamps", "rustup"), "nightly-2026-11-01-aarch64-apple-darwin", start - 30 * DAY_MS);
+    touchToolchainStamp(path.join(tmp, "cache", ".toolchain-stamps", "rustup"), "nightly-2026-12-05-aarch64-apple-darwin", start);
+    const tcPost = post({ INPUT_TOOLCHAIN_TTL_DAYS: "14", INPUT_PRUNE_UNUSED_CARGO: "false" });
+    assert.equal(tcPost.status, 0, tcPost.stderr);
+    assert.equal(fs.existsSync(oldTc), false);
+    assert.equal(fs.existsSync(curTc), true);
+    assert.equal(fs.existsSync(fresh), true, "toolchain expiry must not wipe active target/");
+    assert.equal(fs.existsSync(tmpAsset), true);
+
+    // Bumping rust-toolchain.toml clears dead compiler artifacts in main.mjs before the build, keeping target/tmp.
+    fs.writeFileSync(path.join(tmp, "rust-toolchain.toml"), '[toolchain]\nchannel = "nightly-2026-12-12"\n');
+    const bumped = run("main.mjs", { GITHUB_ENV: envFile, GITHUB_OUTPUT: path.join(tmp, "github_output") });
+    assert.equal(bumped.status, 0, bumped.stderr);
+    assert.match(bumped.stdout, /Rust toolchain changed .* cleared \d+ Cargo compiler artifact dir\(s\) before build/);
+    assert.equal(fs.existsSync(fresh), false);
+    assert.equal(fs.existsSync(tmpAsset), true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

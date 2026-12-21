@@ -3,12 +3,22 @@ import path from "node:path";
 import {
   appendGithubFile,
   cargoStartEnv,
+  collectCargoTargetDirs,
   detectActiveToolchains,
   linkDir,
   parseStickyCache,
   planStickyMappings,
+  reconcileActiveRustToolchain,
+  runHighWaterCleanup,
   touchToolchainStamp,
 } from "./lib.mjs";
+
+const GIB = 1024 ** 3;
+
+function fmtUsage(u) {
+  if (!u) return "unknown";
+  return `${u.usedPct.toFixed(1)}% (${(u.freeBytes / GIB).toFixed(1)} GiB free)`;
+}
 
 const setOutput = (k, v) => appendGithubFile(process.env.GITHUB_OUTPUT, [`${k}=${v}`]);
 
@@ -81,9 +91,10 @@ async function main() {
   appendGithubFile(process.env.GITHUB_ENV, envLines);
   appendGithubFile(process.env.GITHUB_PATH, plan.addPaths);
 
+  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
   const active = detectActiveToolchains({
     stickyDir,
-    workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
+    workspace,
     env: { ...process.env, ...plan.envs },
   });
   const stampsRoot = path.join(stickyDir, "cache", ".toolchain-stamps");
@@ -92,6 +103,41 @@ async function main() {
   }
   for (const ver of active.zig) {
     touchToolchainStamp(path.join(stampsRoot, "zig"), ver);
+  }
+
+  const targetDirs = collectCargoTargetDirs(stickyDir, {
+    cargoTargetDir: plan.envs.CARGO_TARGET_DIR || process.env.CARGO_TARGET_DIR || "",
+    workspace,
+  });
+
+  if (active.rustup.length > 0) {
+    const tc = reconcileActiveRustToolchain({
+      stickyDir,
+      targetDirs,
+      activeToolchain: active.rustup[0],
+      clearOnChange: true,
+    });
+    if (tc.changed) {
+      console.log(
+        `Rust toolchain changed (${tc.previous} -> ${tc.current}): cleared ${tc.cleared} Cargo compiler artifact dir(s) before build.`,
+      );
+    }
+  }
+
+  const highWaterPct = Number.parseInt(process.env.INPUT_HIGH_WATER_PCT ?? "80", 10);
+  if (Number.isFinite(highWaterPct) && highWaterPct > 0) {
+    const preHighWaterPct = Math.max(1, highWaterPct - 10);
+    const res = runHighWaterCleanup({
+      stickyDir,
+      targetDirs,
+      highWaterPct: preHighWaterPct,
+      allowTier3: false,
+    });
+    if (res.triggered) {
+      console.log(
+        `Sticky disk pre-job cleanup (${fmtUsage(res.initialUsage)} -> ${fmtUsage(res.finalUsage)}): ${res.actions.join("; ") || "no removable caches found"}`,
+      );
+    }
   }
 
   setOutput("stickydisk_dir", stickyDir);

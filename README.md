@@ -32,7 +32,7 @@ jobs:
 | `prune_unused_cargo` | `"true"` | After a job that passed, remove the Cargo build units it didn't use. See [below](#unused-cargo-build-units). |
 | `prune_incremental_days` | `"3"` | Remove Cargo incremental session directories older than N days. `0` disables. |
 | `toolchain_ttl_days` | `"14"` | Remove `rustup`, `zig` and versioned custom installs unused for N days, keeping the active and last versions. `0` disables. |
-| `high_water_pct` | `"80"` | Past this disk usage, shed caches cheapest-first: incremental directories, then re-downloadable caches, then (at 90%, or under 16 GiB free) `target/`. `0` disables. |
+| `high_water_pct` | `"80"` | Past this disk usage (or under 20 GiB free), shed caches cheapest-first: incremental directories, then re-downloadable caches, then (at 90%) `target/`. In the main step, triggers 10 points earlier without touching `target/`. `0` disables. |
 | `fail_if_unavailable` | `"false"` | Fail the step if the job's sticky disk didn't mount. |
 
 ### Versioned custom paths
@@ -70,8 +70,11 @@ reuses, and the post step removes the units untouched since the job began.
 - **Only after a job that passed**, read from the `job_status` input. Leave it unset.
 - **One job shape per `sticky=<name>`.** Jobs that run different cargo commands on the same disk prune each other's
   units. Give them different names, or set `prune_unused_cargo: false`.
-- **Every cargo command must see the variable.** One that doesn't (`cargo +stable`, a scrubbed environment) has its
-  units rebuilt on every run.
+- **Full rebuilds on nightly.** After a toolchain, `rustflags`, or core dependency bump where no prior unit carries a
+  reuse mark, both the sticky post step and `prune/` still prune superseded units when `cargo --version` is nightly,
+  the flag is still set, and the job used at least one unit. On a sticky disk, if the active rustup toolchain changes
+  from the previous run, the main step also clears dead Cargo compiler output (`build/`, `deps/`, `.fingerprint/`,
+  `incremental/`) before the build starts while leaving `target/tmp/` intact.
 
 ## `prune/`
 
@@ -94,10 +97,8 @@ Windows.
 | `target_dirs` | `CARGO_TARGET_DIR`, or `target` | Target directories, one per line, relative to the workspace. |
 
 Its pre step sets the variable and records the job start, at the beginning of the job and whatever the step's `if:`.
-The step outputs `kept` and `pruned`, in build units. It differs from the post step in one way: after a full rebuild (a
-toolchain or `rustflags` bump) no unit carries a mark, and it prunes anyway when cargo is a nightly, the variable is
-still set and the job used at least one unit. So here a cargo command that doesn't see the variable, in a job that
-compiled something, has the units it reused pruned.
+The step outputs `kept` and `pruned`, in build units. Both actions use the same nightly full-rebuild check, so a cargo
+command that doesn't see the variable in a job that compiled something has the units it reused pruned.
 
 ## Test
 
