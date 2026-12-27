@@ -80,40 +80,40 @@ export async function setup(env = process.env) {
   console.log(`sccache: ${size} at ${disk.SCCACHE_DIR}, ${mode === "disk" ? "disk only" : `S3 ${mode} for ${session.bucket}`}`);
 }
 
-function summary(mode, stats) {
-  const access = stats.multi_level.length === 1 ? "disk only" : `S3 ${mode}`;
-  return [
-    `### sccache (${access})`,
-    "",
-    "| Tier | Hits | Misses | Writes | Write failures | Backfills received |",
-    "|---|---:|---:|---:|---:|---:|",
-    ...stats.multi_level.map((level, i) =>
-      `| ${i === 0 ? "Disk" : "S3"} | ${level.hits} | ${level.misses} | ${level.writes} | ${level.write_failures} | ${level.backfills_to} |`),
-    "",
-    `Cache read errors: ${stats.cache_read_errors} · Timeouts: ${stats.cache_timeouts}`,
-  ];
+function cacheAccess(env) {
+  if (env.STATE_mode === "disk") return "disk only";
+  try {
+    const { status, stdout } = sccache(env, ["--show-adv-stats", "--stats-format=json"]);
+    const levels = JSON.parse(stdout).stats.multi_level;
+    if (status !== 0 || !levels?.length) throw new Error("Missing cache tiers");
+    const remote = levels[1];
+    if (!remote) {
+      console.log("::warning::sccache finished with only the disk tier. The daemon may have restarted.");
+      return "disk only";
+    }
+    const failures = remote.write_failures;
+    if (failures) console.log(`::warning::sccache failed to write ${failures} ${failures === 1 ? "object" : "objects"} to S3.`);
+    return `S3 ${env.STATE_mode}`;
+  } catch {
+    console.log("::warning::Could not check the remote sccache tier.");
+    return "unknown";
+  }
 }
 
 export function finish(env = process.env) {
   if (!env.STATE_mode) return;
+  const access = cacheAccess(env);
+  // Shutdown prints the same full report as --show-stats.
+  const { status, stdout } = sccache(env, ["--stop-server"]);
+  if (status !== 0) return console.log("::warning::Could not stop the sccache server.");
+  if (!stdout?.trim()) return console.log("::warning::No sccache statistics returned.");
+  console.log(stdout.trimEnd());
   try {
-    const result = sccache(env, ["--show-adv-stats", "--stats-format=json"]);
-    const { stats, effective_cache_mode } = JSON.parse(result.stdout);
-    if (result.status !== 0 || !effective_cache_mode || !stats.multi_level?.length) {
-      throw new Error("Missing sccache statistics");
-    }
-    const remote = stats.multi_level[1];
-    if (!remote && env.STATE_mode !== "disk") {
-      console.log("::warning::sccache finished with only the disk tier. The daemon may have restarted.");
-    } else if (remote?.write_failures) {
-      console.log(`::warning::sccache failed to write ${remote.write_failures} ${remote.write_failures === 1 ? "object" : "objects"} to S3.`);
-    }
-    const lines = summary(env.STATE_mode, stats);
-    console.log(lines.join("\n"));
-    appendGithubFile(env.GITHUB_STEP_SUMMARY, lines);
+    const report = stdout.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    appendGithubFile(env.GITHUB_STEP_SUMMARY, [
+      "<details>", `<summary>sccache (${access})</summary>`, "", `<pre>${report}</pre>`, "", "</details>",
+    ]);
   } catch {
-    console.log("::warning::Could not report sccache statistics.");
-  } finally {
-    if (sccache(env, ["--stop-server"]).status !== 0) console.log("::warning::Could not stop the sccache server.");
+    console.log("::warning::Could not write the sccache job summary.");
   }
 }
