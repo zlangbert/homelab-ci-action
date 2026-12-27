@@ -1,10 +1,11 @@
-# Homelab Sticky Cache Action
+# Homelab CI Actions
 
-Published from `zlangbert/homelab` (`apps/ci-runners/action/`) to `zlangbert/homelab-ci-action`. Three actions:
+Published from `zlangbert/homelab` (`apps/ci-runners/action/`) to `zlangbert/homelab-ci-action`. Four actions:
 
 - [`checkout/`](#checkout) maps the workspace and runs `actions/checkout`.
 - The root action maps the workspace or tool caches onto a macOS, Linux or Windows sticky disk using RunsOn's `sticky_cache` syntax.
   Its post step cleans up selected tool caches as the job user after successful setup.
+- [`sccache/`](#sccache) starts sccache with a local disk and a project-scoped remote cache.
 - [`prune/`](#prune) prunes unused Cargo build output on any runner, for jobs that use `actions/cache`.
 
 ## Checkout
@@ -24,8 +25,7 @@ jobs:
 ```
 
 The label attaches a private disk at boot. Keep the same name and size to reuse an existing
-checkout at `_work/<repo>/<repo>` on that disk. Remove the old `:work` suffix from the label
-when switching to this action. The controller rejects it.
+checkout at `_work/<repo>/<repo>` on that disk.
 
 The [composite](checkout/action.yml) uses GitHub.com's [`$/` reference](https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#runsstepsuses)
 to run the root action at the same revision before checkout. It then runs pinned
@@ -171,6 +171,56 @@ reuses, and the post step removes the units untouched since the job began.
   from the previous run, the main step also clears dead Cargo compiler output (`build/`, `deps/`, `.fingerprint/`,
   `incremental/`) before the build starts while leaving `target/tmp/` intact.
 
+## sccache
+
+Run [the action](sccache/action.yml) once per job after installing sccache
+and before any compiles. The workflow supplies its own Rust toolchain.
+Keep compiler selection in the workflow so other languages can use the same
+action. Remove any `SCCACHE_GHA_*` settings. Disable Mozilla's post-job
+annotations because this action reports both tiers and stops the server first.
+
+```yaml
+jobs:
+  build:
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: homelab=${{ github.run_id }}/os=windows/arch=amd64/cpu=8/ram=8/sticky=windows-build:100gb
+    steps:
+      - uses: zlangbert/homelab-ci-action/checkout@v1
+      # Install the project's toolchain here.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.23.0
+          disable_annotations: true
+      - uses: zlangbert/homelab-ci-action/sccache@v1
+        with:
+          project: roundhouse
+          local_size: 4G
+      - run: cargo test --locked
+        env:
+          RUSTC_WRAPPER: sccache
+```
+
+- `project` (required) selects the provisioned `ci-cache-<project>` bucket
+  and roles. All platforms use the `sccache/` prefix.
+- `local_size` defaults to `4G`. sccache manages eviction under
+  `cache/sccache` on a ready sticky disk or under `RUNNER_TEMP` otherwise.
+  No sticky preset is required.
+
+A `pull_request` job requests read-only S3 access. Push, scheduled and manual
+runs on `refs/heads/main` request read/write access. Other events and refs
+use disk only. SeaweedFS authorizes the exact GitHub OIDC subject. Only give
+`id-token: write` to jobs allowed to assume the corresponding role. Treat
+the whole job as having that access. The one-hour session is passed only
+to the sccache daemon and is never persisted or renewed.
+
+Remote access needs HTTPS to `ci-cache.internal.home.zachlangbert.com`.
+An unavailable identity or endpoint leaves disk caching enabled. A remote
+hit fills the local cache, including on PRs. Remote writes are best effort.
+A replacement daemon started mid-job uses disk only. The post step reports
+hits, misses, writes, write failures and backfills by tier in the job summary.
+
 ## `prune/`
 
 The same pruning for a job that keeps `target/` in `actions/cache`. Runs on Linux (container jobs too), macOS and
@@ -203,6 +253,6 @@ node --test *.test.mjs
 
 ## Publish
 
-Copy this entire directory (including `checkout/` and `prune/`) over a checkout of
+Copy this entire directory (including `checkout/`, `prune/` and `sccache/`) over a checkout of
 `zlangbert/homelab-ci-action`. Delete files that are no longer here, commit, tag the release,
 and move `v1` to it.

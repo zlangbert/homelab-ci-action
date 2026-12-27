@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import { collectCargoTargetDirs, parseStickyCache, planStickyMappings } from "./cache.mjs";
 import { cargoStartEnv } from "./cargo.mjs";
-import { appendGithubFile, linkDir } from "./filesystem.mjs";
+import { appendGithubFile, linkDir, stickyDisk } from "./filesystem.mjs";
 import { fmtUsage, runHighWaterCleanup } from "./pressure.mjs";
 import { maintainToolchains } from "./toolchains.mjs";
 import { mapWorkspace } from "./workspace.mjs";
@@ -14,38 +14,16 @@ function reportDisk(dir, name) {
   ]);
 }
 
-async function waitForFile(filePath, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (fs.existsSync(filePath)) return true;
-    await new Promise((r) => setTimeout(r, 250));
-  }
-  return fs.existsSync(filePath);
-}
-
 async function main() {
-  const stickyDir = process.env.RUNS_ON_STICKYDISK_DIR ?? "";
-  const stickyName = process.env.RUNS_ON_STICKYDISK_NAME ?? "";
-  const readyFile = process.env.RUNS_ON_STICKYDISK_READY_FILE ?? "";
-  const unavailableFile = process.env.RUNS_ON_STICKYDISK_UNAVAILABLE_FILE ?? "";
-  const failIfUnavailable = (process.env.INPUT_FAIL_IF_UNAVAILABLE ?? "false").toLowerCase() === "true";
-
-  // No sticky disk, as on GitHub's runners: do nothing, like runs-on/action@v2.
+  const { dir: stickyDir, name: stickyName, warning } = await stickyDisk();
   if (!stickyDir) {
-    console.log("RUNS_ON_STICKYDISK_DIR is not set; skipping sticky_cache setup.");
-    return reportDisk("", "");
-  }
-
-  const unavailable = (message) => {
-    if (failIfUnavailable) throw new Error(message);
-    console.log(`::warning::${message} Continuing cold.`);
-    reportDisk("", stickyName);
-  };
-  if (unavailableFile && fs.existsSync(unavailableFile)) {
-    return unavailable(`Sticky disk ${stickyName || "(default)"} is marked unavailable (${unavailableFile}).`);
-  }
-  if (readyFile && !(await waitForFile(readyFile, 15_000))) {
-    return unavailable(`Timed out waiting for sticky disk ready marker ${readyFile}.`);
+    if (warning) {
+      if (process.env.INPUT_FAIL_IF_UNAVAILABLE?.toLowerCase() === "true") throw new Error(warning);
+      console.log(`::warning::${warning} Continuing cold.`);
+    } else {
+      console.log("RUNS_ON_STICKYDISK_DIR is not set; skipping sticky_cache setup.");
+    }
+    return reportDisk("", stickyName);
   }
 
   const entries = parseStickyCache(process.env.INPUT_STICKY_CACHE ?? "");

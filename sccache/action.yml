@@ -1,0 +1,13 @@
+name: Homelab sccache
+description: Start an installed sccache with a local disk cache and optional GitHub OIDC access to the project's S3 cache.
+inputs:
+  project:
+    description: CI cache project slug identifying the bucket and GitHub OIDC roles.
+    required: true
+  local_size:
+    description: Disk cache limit in sccache units, such as 512M or 4G.
+    default: 4G
+runs:
+  using: node24
+  main: main.mjs
+  post: post.mjs

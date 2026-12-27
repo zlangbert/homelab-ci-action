@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const pathsFor = (platform) => platform === "win32" ? path.win32 : path.posix;
 
@@ -87,6 +88,24 @@ export function isDirectory(dir) {
     return fs.lstatSync(dir).isDirectory();
   } catch {
     return false;
+  }
+}
+
+/** A mount path alone does not mean the guest has finished attaching the disk. */
+export async function stickyDisk(env = process.env) {
+  const dir = env.RUNS_ON_STICKYDISK_DIR;
+  if (!dir) return { name: "" };
+  const name = env.RUNS_ON_STICKYDISK_NAME ?? "";
+  const ready = env.RUNS_ON_STICKYDISK_READY_FILE;
+  const unavailable = env.RUNS_ON_STICKYDISK_UNAVAILABLE_FILE;
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    if (unavailable && fs.existsSync(unavailable)) {
+      return { name, warning: `Sticky disk ${name || "(default)"} is marked unavailable (${unavailable}).` };
+    }
+    if (!ready || fs.existsSync(ready)) return { name, dir };
+    if (Date.now() >= deadline) return { name, warning: `Timed out waiting for sticky disk ready marker ${ready}.` };
+    await delay(250);
   }
 }
 
