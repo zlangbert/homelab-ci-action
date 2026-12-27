@@ -1,0 +1,63 @@
+name: Homelab Sticky Checkout
+description: Map the checkout onto the attached sticky disk, then run actions/checkout.
+inputs:
+  repository:
+    description: Repository with owner
+    default: ${{ github.repository }}
+  ref:
+    description: Branch, tag or SHA to check out
+  token:
+    description: GitHub token to fetch the repository
+    default: ${{ github.token }}
+  fetch-depth:
+    description: Number of commits to fetch, or 0 for all history
+    default: "1"
+  fetch-tags:
+    description: Fetch tags even for a shallow checkout
+    default: "false"
+  lfs:
+    description: Download Git LFS files
+    default: "false"
+  submodules:
+    description: Fetch submodules (true, recursive or false)
+    default: "false"
+  clean:
+    description: Clean and reset before fetching, including ignored build output
+    default: "false"
+  persist-credentials:
+    description: Leave authentication configured until the checkout post step
+    default: "false"
+  fail_if_unavailable:
+    description: Fail if a requested sticky disk is unavailable
+    default: "false"
+outputs:
+  ref:
+    description: Checked out ref
+    value: ${{ steps.checkout.outputs.ref }}
+  commit:
+    description: Checked out commit SHA
+    value: ${{ steps.checkout.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    # Resolve the root action in this action's repository at the same revision.
+    - uses: $/
+      with:
+        sticky_cache: workspace
+        fail_if_unavailable: ${{ inputs.fail_if_unavailable }}
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      id: checkout
+      # Checkout scopes its token with includeIf.gitdir using the logical path.
+      # Git's automatic discovery would resolve the workspace link first.
+      env:
+        GIT_DIR: ${{ github.workspace }}/.git
+      with:
+        repository: ${{ inputs.repository }}
+        ref: ${{ inputs.ref }}
+        token: ${{ inputs.token }}
+        fetch-depth: ${{ inputs.fetch-depth }}
+        fetch-tags: ${{ inputs.fetch-tags }}
+        lfs: ${{ inputs.lfs }}
+        submodules: ${{ inputs.submodules }}
+        clean: ${{ inputs.clean }}
+        persist-credentials: ${{ inputs.persist-credentials }}

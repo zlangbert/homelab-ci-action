@@ -1,21 +1,20 @@
 # Homelab Sticky Cache Action
 
-Published from `zlangbert/homelab` (`apps/ci-runners/action/`) to `zlangbert/homelab-ci-action`. Two actions:
+Published from `zlangbert/homelab` (`apps/ci-runners/action/`) to `zlangbert/homelab-ci-action`. Three actions:
 
-- The root action maps caches onto a macOS, Linux or Windows sticky disk using RunsOn's `sticky_cache` syntax.
-  It runs cleanup as the job user in its post step, only after setup succeeds.
+- [`checkout/`](#checkout) maps the workspace and runs `actions/checkout`.
+- The root action maps the workspace or tool caches onto a macOS, Linux or Windows sticky disk using RunsOn's `sticky_cache` syntax.
+  Its post step cleans up selected tool caches as the job user after successful setup.
 - [`prune/`](#prune) prunes unused Cargo build output on any runner, for jobs that use `actions/cache`.
 
-## Sticky cache
+## Checkout
 
 ```yaml
 jobs:
   macos:
-    runs-on: homelab=${{ github.run_id }}/os=macos/arch=arm64/sticky=cargo:80gb:work
+    runs-on: homelab=${{ github.run_id }}/os=macos/arch=arm64/sticky=cargo:80gb
     steps:
-      - uses: actions/checkout@v4
-        with:
-          clean: false
+      - uses: zlangbert/homelab-ci-action/checkout@v1
       - uses: zlangbert/homelab-ci-action@v1
         with:
           sticky_cache: |
@@ -24,16 +23,57 @@ jobs:
             custom, path=~/.local/bin
 ```
 
+The label attaches a private disk at boot. Keep the same name and size to reuse an existing
+checkout at `_work/<repo>/<repo>` on that disk. Remove the old `:work` suffix from the label
+when switching to this action. The controller rejects it.
+
+The [composite](checkout/action.yml) uses GitHub.com's [`$/` reference](https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax#runsstepsuses)
+to run the root action at the same revision before checkout. It then runs pinned
+`actions/checkout` with `clean: false` and `persist-credentials: false`. It accepts
+`repository`, `ref`, `token`, `fetch-depth`, `fetch-tags`, `lfs`, `submodules` and overrides for
+both defaults. It returns `ref` and `commit`. Use `fetch-depth: 0` for full history.
+An unavailable disk falls back to an ordinary checkout unless you set `fail_if_unavailable: true`.
+With no disk requested, checkout works on the VM.
+
+Only `GITHUB_WORKSPACE` links to the disk. The runner's `_temp`, `_actions`, tool directory
+and state stay on the VM. A warm checkout can reuse `.git`, LFS objects, unchanged source
+mtimes and ignored files including `target/`. Keep secrets and temporary files outside the
+checkout. Use one repository per lineage. Git can overwrite conflicting files and
+`actions/checkout` can recreate the checkout if the remote changes.
+
+To control checkout separately, use the root action's `workspace` preset alone as the first
+step. The action leaves its working directory before replacing the runner's empty directory
+with a symlink or Windows junction. It accepts an existing mapping to the same checkout
+and refuses to merge a populated workspace or follow links in the restored path.
+
+```yaml
+- uses: zlangbert/homelab-ci-action@v1
+  with:
+    sticky_cache: workspace
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  env:
+    GIT_DIR: ${{ github.workspace }}/.git
+  with:
+    clean: false
+    persist-credentials: false
+```
+
+Checkout v7 scopes its credential file to the logical Git directory. The composite sets
+`GIT_DIR` on that step so Git uses the same path through the workspace link. If you enable
+`persist-credentials`, use the same step environment for subsequent authenticated Git commands.
+
+## Sticky cache
+
 | Input | Default | Description |
 |---|---|---|
-| `sticky_cache` | `""` | Enter one per line. Choose `rust`/`cargo`, `rust-target`/`cargo-target`, `rustup`, `zig`, `go`, `node`/`npm`, `pnpm`, `bun`, `uv`, `python`/`pip`, `homebrew`/`brew` (macOS and Linux), `xcode`/`spm` (macOS only), or `custom,path=...`. Unsupported platforms skip a preset with a warning. |
+| `sticky_cache` | `""` | Use `workspace` alone before checkout or enter tool presets after checkout, one per line. Choose `rust`/`cargo`, `rust-target`/`cargo-target`, `rustup`, `zig`, `go`, `node`/`npm`, `pnpm`, `bun`, `uv`, `python`/`pip`, `homebrew`/`brew` (macOS and Linux), `xcode`/`spm` (macOS only), or `custom,path=...`. Unsupported platforms skip a preset with a warning. |
 | `prune_unused_cargo` | `"true"` | After a job that passed, remove the Cargo build units it didn't use. See [below](#unused-cargo-build-units). |
 | `prune_incremental_days` | `"3"` | Remove Cargo incremental session directories older than N days. `0` disables. |
 | `toolchain_ttl_days` | `"14"` | Remove `rustup`, `zig` and versioned custom installs unused for N days, keeping the active and last versions. `0` disables. |
 | `high_water_pct` | `"80"` | Start reclaiming space from selected caches at this usage percentage. Setup starts 10 points earlier. See [disk pressure](#disk-pressure). `0` disables. |
 | `fail_if_unavailable` | `"false"` | Fail the step if the job's sticky disk didn't mount. |
 
-Run the action after checkout and before installing tools. The guest provides
+Run tool presets after checkout and before installing tools. The guest provides
 `RUNS_ON_STICKYDISK_DIR` and availability markers. The action puts tool caches inside
 `cache` under that root. Without a disk, the action skips setup and cleanup.
 
@@ -44,7 +84,7 @@ Run the action after checkout and before installing tools. The guest provides
 - Only `rustup` and `zig` expire their respective toolchain installs. Windows uses
   the image's Zig and only maps its download and build cache. Versioned custom paths
   have their own retention, independent of the language presets.
-- With `:work` and `clean: false`, the checkout and its `target` directory persist. Use
+- With `checkout/`, the checkout and its `target` directory persist by default. Use
   `rust-target` to place compiler output on the sticky disk independently of the checkout.
 
 ### Disk pressure
@@ -61,17 +101,14 @@ It checks for Cargo's profile lock before clearing compiler output directories s
 
 ### Windows
 
-Windows support starts with `v1.7.0`. This example assumes the runner image's
-verified Rustup installer and a checked-in `rust-toolchain.toml`.
+This example assumes the runner image's verified Rustup installer and a checked-in `rust-toolchain.toml`.
 
 ```yaml
 jobs:
   windows:
-    runs-on: homelab=${{ github.run_id }}/os=windows/arch=amd64/sticky=windows-build:100gb:work
+    runs-on: homelab=${{ github.run_id }}/os=windows/arch=amd64/sticky=windows-build:100gb
     steps:
-      - uses: actions/checkout@v4
-        with:
-          clean: false
+      - uses: zlangbert/homelab-ci-action/checkout@v1
       - uses: zlangbert/homelab-ci-action@v1
         with:
           fail_if_unavailable: true
@@ -166,5 +203,6 @@ node --test *.test.mjs
 
 ## Publish
 
-Copy this directory over a checkout of `zlangbert/homelab-ci-action` (deleting what is no longer here), commit, tag the
-release, and move `v1` to it.
+Copy this entire directory (including `checkout/` and `prune/`) over a checkout of
+`zlangbert/homelab-ci-action`. Delete files that are no longer here, commit, tag the release,
+and move `v1` to it.

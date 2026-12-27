@@ -1,10 +1,11 @@
 name: Homelab Sticky Cache
-description: Maps language/tool caches and custom paths onto a macOS, Linux or Windows RunsOn-style sticky disk, and prunes what the job no longer uses in the post step.
+description: Maps the checkout, language/tool caches and custom paths onto a macOS, Linux or Windows RunsOn-style sticky disk, and prunes what the job no longer uses in the post step.
 inputs:
   sticky_cache:
     description: |
       Newline-separated cache entries matching RunsOn's sticky_cache syntax.
       Only selected presets enable tool-specific setup and cleanup.
+      Use workspace alone before checkout. Select tool presets in a separate step after checkout.
       Presets: rust (or cargo), rust-target (or cargo-target), rustup, zig, go, node (or npm), pnpm, bun, uv, python (or pip), homebrew (or brew, macOS and Linux), xcode (or spm, macOS only).
       Custom paths: custom,path=target,path=~/.cache/tool
       Versioned installs: custom,path=~/.local/share/sdk,version=1.2.3

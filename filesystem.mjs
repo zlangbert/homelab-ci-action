@@ -21,17 +21,21 @@ export function isDescendant(root, candidate) {
 }
 
 /** Windows directory junctions work for a standard account without symlink privileges. */
+export function createDirectoryLink(target, link) {
+  fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+}
+
+/** Migrate tool caches only. A checkout must never merge two working trees. */
 export function linkDir(targetPath, stickyTarget) {
   fs.mkdirSync(stickyTarget, { recursive: true });
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
-  const link = (file) => fs.symlinkSync(stickyTarget, file, process.platform === "win32" ? "junction" : "dir");
-  if (!stat) return link(targetPath);
+  if (!stat) return createDirectoryLink(stickyTarget, targetPath);
 
   if (stat.isSymbolicLink()) {
     if (fs.existsSync(targetPath) && fs.realpathSync.native(targetPath) === fs.realpathSync.native(stickyTarget)) return;
     fs.unlinkSync(targetPath);
-    return link(targetPath);
+    return createDirectoryLink(stickyTarget, targetPath);
   }
   if (!stat.isDirectory()) throw new Error("Expected a directory at " + targetPath);
   const source = fs.realpathSync.native(targetPath);
@@ -46,7 +50,7 @@ export function linkDir(targetPath, stickyTarget) {
   const backup = targetPath + ".sticky-" + crypto.randomUUID();
   fs.renameSync(targetPath, backup);
   try {
-    link(targetPath);
+    createDirectoryLink(stickyTarget, targetPath);
   } catch (err) {
     fs.renameSync(backup, targetPath);
     throw err;
@@ -86,22 +90,26 @@ export function isDirectory(dir) {
   }
 }
 
-/** Never follow links when maintaining or evicting managed caches. */
-export function cacheDirectory(stickyDir, relative, { create = false } = {}) {
+/** Check each component before descending into a restored disk, including when creating directories. */
+export function stickyDirectory(stickyDir, parts, { create = false } = {}) {
   let dir = stickyDir;
-  for (const part of ["cache", ...relative.split("/")]) {
-    if (!part || part === "." || part === ".." || part.includes("\\")) return null;
+  for (const part of parts) {
+    if (!part || part === "." || part === ".." || /[\\/]/.test(part)) return null;
     dir = path.join(dir, part);
-    if (create && !fs.existsSync(dir)) {
-      try {
-        fs.mkdirSync(dir);
-      } catch {
-        return null;
-      }
-    }
-    if (!isDirectory(dir)) return null;
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (create && !stat) fs.mkdirSync(dir);
+    else if (!stat?.isDirectory()) return null;
   }
   return dir;
+}
+
+/** Housekeeping skips inaccessible caches. Workspace setup propagates filesystem errors. */
+export function cacheDirectory(stickyDir, relative, options) {
+  try {
+    return stickyDirectory(stickyDir, ["cache", ...relative.split("/")], options);
+  } catch {
+    return null;
+  }
 }
 
 export function appendGithubFile(filePath, lines) {

@@ -231,7 +231,7 @@ test("critical pressure cannot promote a workspace, ancestor, sibling or foreign
   const checkout = path.join(work, "org", "repo");
   const sibling = path.join(work, "org", "other", "target");
   const workspace = path.join(disk, "runner", "_work", "org", "repo");
-  linkDir(path.join(disk, "runner", "_work"), work);
+  linkDir(workspace, checkout);
   const cache = path.join(disk, "cache", "rustup", "toolchains");
   const managed = path.join(disk, "cache", "cargo-target");
   const protectedDirs = [disk, work, path.dirname(checkout), checkout, sibling, cache, managed];

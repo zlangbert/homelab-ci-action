@@ -215,7 +215,7 @@ export function collectCargoTargetDirs(stickyDir, { policy, workspace, cargoTarg
   }
 
   try {
-    // _work itself is a junction/symlink on the runner. Resolve it before
+    // The workspace can be a junction or symlink. Resolve it before
     // comparing paths, including absolute CARGO_TARGET_DIR values.
     const disk = fs.realpathSync.native(stickyDir);
     const work = path.join(disk, "_work");
@@ -226,7 +226,7 @@ export function collectCargoTargetDirs(stickyDir, { policy, workspace, cargoTarg
     if (isDirectory(work) && isDescendant(work, checkout) && isDescendant(checkout, target)) {
       return [target];
     }
-    // A workflow can explicitly link target onto the disk, even without :work.
+    // A workflow can explicitly link target onto the disk, even with an ephemeral checkout.
     for (const mapping of policy.custom) {
       const mapped = cacheDirectory(disk, customCachePath(mapping));
       if (mapped && !path.relative(mapped, target)) return [target];

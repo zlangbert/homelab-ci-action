@@ -4,6 +4,7 @@ import { cargoStartEnv } from "./cargo.mjs";
 import { appendGithubFile, linkDir } from "./filesystem.mjs";
 import { fmtUsage, runHighWaterCleanup } from "./pressure.mjs";
 import { maintainToolchains } from "./toolchains.mjs";
+import { mapWorkspace } from "./workspace.mjs";
 
 function reportDisk(dir, name) {
   appendGithubFile(process.env.GITHUB_OUTPUT, [
@@ -47,8 +48,14 @@ async function main() {
     return unavailable(`Timed out waiting for sticky disk ready marker ${readyFile}.`);
   }
 
-  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
   const entries = parseStickyCache(process.env.INPUT_STICKY_CACHE ?? "");
+  if (entries.some(({ mode }) => mode === "workspace")) {
+    if (entries.length !== 1) throw new Error("Run workspace alone before checkout and tool presets afterwards.");
+    mapWorkspace(stickyDir, process.env.GITHUB_WORKSPACE);
+    return reportDisk(stickyDir, stickyName);
+  }
+
+  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
   const plan = planStickyMappings(entries, stickyDir, { workspace });
   for (const warning of plan.warnings ?? []) {
     console.log(`::warning::${warning}`);
