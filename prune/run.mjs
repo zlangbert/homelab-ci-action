@@ -1,4 +1,5 @@
-import { appendGithubFile, cargoMarksUnits, cargoStartEnv, pruneUnusedCargo, resolveCargoPruneDirs } from "../lib.mjs";
+import { appendGithubFile } from "../filesystem.mjs";
+import { cargoMarksUnits, cargoStartEnv, pruneUnusedCargo, resolveCargoPruneDirs } from "../cargo.mjs";
 
 const TOOLS = ["cargo"];
 

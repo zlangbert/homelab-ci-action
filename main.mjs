@@ -1,26 +1,17 @@
 import fs from "node:fs";
-import path from "node:path";
-import {
-  appendGithubFile,
-  cargoStartEnv,
-  collectCargoTargetDirs,
-  detectActiveToolchains,
-  linkDir,
-  parseStickyCache,
-  planStickyMappings,
-  reconcileActiveRustToolchain,
-  runHighWaterCleanup,
-  touchToolchainStamp,
-} from "./lib.mjs";
+import { collectCargoTargetDirs, parseStickyCache, planStickyMappings } from "./cache.mjs";
+import { cargoStartEnv } from "./cargo.mjs";
+import { appendGithubFile, linkDir } from "./filesystem.mjs";
+import { fmtUsage, runHighWaterCleanup } from "./pressure.mjs";
+import { maintainToolchains } from "./toolchains.mjs";
 
-const GIB = 1024 ** 3;
-
-function fmtUsage(u) {
-  if (!u) return "unknown";
-  return `${u.usedPct.toFixed(1)}% (${(u.freeBytes / GIB).toFixed(1)} GiB free)`;
+function reportDisk(dir, name) {
+  appendGithubFile(process.env.GITHUB_OUTPUT, [
+    `stickydisk_dir=${dir}`,
+    `stickydisk_name=${name}`,
+    `stickydisk_active=${Boolean(dir)}`,
+  ]);
 }
-
-const setOutput = (k, v) => appendGithubFile(process.env.GITHUB_OUTPUT, [`${k}=${v}`]);
 
 async function waitForFile(filePath, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
@@ -41,36 +32,27 @@ async function main() {
   // No sticky disk, as on GitHub's runners: do nothing, like runs-on/action@v2.
   if (!stickyDir) {
     console.log("RUNS_ON_STICKYDISK_DIR is not set; skipping sticky_cache setup.");
-    setOutput("stickydisk_dir", "");
-    setOutput("stickydisk_name", "");
-    setOutput("stickydisk_active", "false");
-    return;
+    return reportDisk("", "");
   }
 
+  const unavailable = (message) => {
+    if (failIfUnavailable) throw new Error(message);
+    console.log(`::warning::${message} Continuing cold.`);
+    reportDisk("", stickyName);
+  };
   if (unavailableFile && fs.existsSync(unavailableFile)) {
-    const msg = `Sticky disk ${stickyName || "(default)"} is marked unavailable (${unavailableFile}).`;
-    if (failIfUnavailable) throw new Error(msg);
-    console.log(`::warning::${msg} Continuing cold.`);
-    setOutput("stickydisk_dir", "");
-    setOutput("stickydisk_name", stickyName);
-    setOutput("stickydisk_active", "false");
-    return;
+    return unavailable(`Sticky disk ${stickyName || "(default)"} is marked unavailable (${unavailableFile}).`);
   }
-
   if (readyFile && !(await waitForFile(readyFile, 15_000))) {
-    const msg = `Timed out waiting for sticky disk ready marker ${readyFile}.`;
-    if (failIfUnavailable) throw new Error(msg);
-    console.log(`::warning::${msg} Continuing cold.`);
-    setOutput("stickydisk_dir", "");
-    setOutput("stickydisk_name", stickyName);
-    setOutput("stickydisk_active", "false");
-    return;
+    return unavailable(`Timed out waiting for sticky disk ready marker ${readyFile}.`);
   }
 
+  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
   const entries = parseStickyCache(process.env.INPUT_STICKY_CACHE ?? "");
-  const plan = planStickyMappings(entries, stickyDir, {
-    workspace: process.env.GITHUB_WORKSPACE || process.cwd(),
-  });
+  const plan = planStickyMappings(entries, stickyDir, { workspace });
+  for (const warning of plan.warnings ?? []) {
+    console.log(`::warning::${warning}`);
+  }
 
   for (const dir of plan.mkdirs) {
     fs.mkdirSync(dir, { recursive: true });
@@ -79,56 +61,26 @@ async function main() {
     linkDir(target, sticky);
     console.log(`sticky link: ${target} -> ${sticky}`);
   }
-  if (plan.customToolchains.length) {
-    appendGithubFile(process.env.GITHUB_STATE, [`customToolchains=${JSON.stringify(plan.customToolchains)}`]);
-  }
-
   const envLines = Object.entries(plan.envs).map(([k, v]) => {
     console.log(`sticky env: ${k}=${v}`);
     return `${k}=${v}`;
   });
-  envLines.push(...cargoStartEnv());
+  const { policy } = plan;
+  if (policy.cargo) envLines.push(...cargoStartEnv());
   appendGithubFile(process.env.GITHUB_ENV, envLines);
   appendGithubFile(process.env.GITHUB_PATH, plan.addPaths);
 
-  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
-  const active = detectActiveToolchains({
-    stickyDir,
-    workspace,
-    env: { ...process.env, ...plan.envs },
+  const targetDirs = collectCargoTargetDirs(stickyDir, { policy, workspace, cargoTargetDir: process.env.CARGO_TARGET_DIR });
+  maintainToolchains({
+    stickyDir, policy, workspace, targetDirs, beforeBuild: true, env: { ...process.env, ...plan.envs },
   });
-  const stampsRoot = path.join(stickyDir, "cache", ".toolchain-stamps");
-  for (const name of active.rustup) {
-    touchToolchainStamp(path.join(stampsRoot, "rustup"), name);
-  }
-  for (const ver of active.zig) {
-    touchToolchainStamp(path.join(stampsRoot, "zig"), ver);
-  }
-
-  const targetDirs = collectCargoTargetDirs(stickyDir, {
-    cargoTargetDir: plan.envs.CARGO_TARGET_DIR || process.env.CARGO_TARGET_DIR || "",
-    workspace,
-  });
-
-  if (active.rustup.length > 0) {
-    const tc = reconcileActiveRustToolchain({
-      stickyDir,
-      targetDirs,
-      activeToolchain: active.rustup[0],
-      clearOnChange: true,
-    });
-    if (tc.changed) {
-      console.log(
-        `Rust toolchain changed (${tc.previous} -> ${tc.current}): cleared ${tc.cleared} Cargo compiler artifact dir(s) before build.`,
-      );
-    }
-  }
 
   const highWaterPct = Number.parseInt(process.env.INPUT_HIGH_WATER_PCT ?? "80", 10);
   if (Number.isFinite(highWaterPct) && highWaterPct > 0) {
     const preHighWaterPct = Math.max(1, highWaterPct - 10);
     const res = runHighWaterCleanup({
       stickyDir,
+      policy,
       targetDirs,
       highWaterPct: preHighWaterPct,
       allowTier3: false,
@@ -140,9 +92,12 @@ async function main() {
     }
   }
 
-  setOutput("stickydisk_dir", stickyDir);
-  setOutput("stickydisk_name", stickyName);
-  setOutput("stickydisk_active", "true");
+  reportDisk(stickyDir, stickyName);
+  // GitHub also invokes post after a skipped or failed setup. Only arm it on success.
+  appendGithubFile(process.env.GITHUB_STATE, [
+    `stickyDir=${stickyDir}`,
+    `policy=${JSON.stringify(policy)}`,
+  ]);
 }
 
 main().catch((err) => {

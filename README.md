@@ -1,9 +1,9 @@
-# Homelab macOS Sticky Cache Action
+# Homelab Sticky Cache Action
 
-Published from `zlangbert/homelab` (`apps/macos-runners/action/`) to `zlangbert/homelab-ci-action`. Two actions:
+Published from `zlangbert/homelab` (`apps/ci-runners/action/`) to `zlangbert/homelab-ci-action`. Two actions:
 
-- The root action maps caches onto a `macos-runners` sticky disk, as RunsOn's `runs-on/action@v2` does with
-  `sticky_cache`, and prunes the disk in its post step. Without a sticky disk it does nothing.
+- The root action maps caches onto a macOS, Linux or Windows sticky disk using RunsOn's `sticky_cache` syntax.
+  It runs cleanup as the job user in its post step, only after setup succeeds.
 - [`prune/`](#prune) prunes unused Cargo build output on any runner, for jobs that use `actions/cache`.
 
 ## Sticky cache
@@ -11,9 +11,7 @@ Published from `zlangbert/homelab` (`apps/macos-runners/action/`) to `zlangbert/
 ```yaml
 jobs:
   macos:
-    runs-on:
-      - homelab-macos=${{ github.run_id }}
-      - sticky=cargo:80gb:work
+    runs-on: homelab=${{ github.run_id }}/os=macos/arch=arm64/sticky=cargo:80gb:work
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,12 +26,72 @@ jobs:
 
 | Input | Default | Description |
 |---|---|---|
-| `sticky_cache` | `""` | One per line: `rust`/`cargo`, `rust-target`/`cargo-target`, `rustup`, `zig`, `go`, `node`/`npm`, `pnpm`, `bun`, `uv`, `python`/`pip`, `homebrew`/`brew`, `xcode`/`spm`, or `custom,path=...`. |
+| `sticky_cache` | `""` | Enter one per line. Choose `rust`/`cargo`, `rust-target`/`cargo-target`, `rustup`, `zig`, `go`, `node`/`npm`, `pnpm`, `bun`, `uv`, `python`/`pip`, `homebrew`/`brew` (macOS and Linux), `xcode`/`spm` (macOS only), or `custom,path=...`. Unsupported platforms skip a preset with a warning. |
 | `prune_unused_cargo` | `"true"` | After a job that passed, remove the Cargo build units it didn't use. See [below](#unused-cargo-build-units). |
 | `prune_incremental_days` | `"3"` | Remove Cargo incremental session directories older than N days. `0` disables. |
 | `toolchain_ttl_days` | `"14"` | Remove `rustup`, `zig` and versioned custom installs unused for N days, keeping the active and last versions. `0` disables. |
-| `high_water_pct` | `"80"` | Past this disk usage (or under 20 GiB free), shed caches cheapest-first: incremental directories, then re-downloadable caches, then (at 90%) `target/`. In the main step, triggers 10 points earlier without touching `target/`. `0` disables. |
+| `high_water_pct` | `"80"` | Start reclaiming space from selected caches at this usage percentage. Setup starts 10 points earlier. See [disk pressure](#disk-pressure). `0` disables. |
 | `fail_if_unavailable` | `"false"` | Fail the step if the job's sticky disk didn't mount. |
+
+Run the action after checkout and before installing tools. The guest provides
+`RUNS_ON_STICKYDISK_DIR` and availability markers. The action puts tool caches inside
+`cache` under that root. Without a disk, the action skips setup and cleanup.
+
+- Only `rust`/`cargo`, `rust-target`/`cargo-target` and `rustup` enable Cargo markers,
+  toolchain change detection and Cargo pruning. A Node-only job manages only its npm cache.
+- `rustup` sets `RUSTUP_HOME`, `CARGO_HOME` and adds Cargo's `bin` to the path for subsequent steps.
+  The workflow installs its chosen toolchain. Choose `rust` alone for just the registry and Git cache.
+- Only `rustup` and `zig` expire their respective toolchain installs. Windows uses
+  the image's Zig and only maps its download and build cache. Versioned custom paths
+  have their own retention, independent of the language presets.
+- With `:work` and `clean: false`, the checkout and its `target` directory persist. Use
+  `rust-target` to place compiler output on the sticky disk independently of the checkout.
+
+### Disk pressure
+
+Setup and post first remove Cargo incremental output, then disposable caches from
+selected presets. On disks of at least 40 GiB, less than 20 GiB free also triggers cleanup.
+If usage still reaches 90% or free space remains below that floor, post can remove the
+entire `cache/cargo-target` directory when the job selected `rust-target` or `cargo-target`.
+
+For a workspace or custom target, the action keeps the target directory. It limits
+cleanup to the current checkout on the disk or a custom cache mapped by this job.
+It checks for Cargo's profile lock before clearing compiler output directories such as
+`build` and `deps`. Setting `CARGO_TARGET_DIR` never grants permission to delete a directory tree wholesale.
+
+### Windows
+
+Windows support starts with `v1.7.0`. This example assumes the runner image's
+verified Rustup installer and a checked-in `rust-toolchain.toml`.
+
+```yaml
+jobs:
+  windows:
+    runs-on: homelab=${{ github.run_id }}/os=windows/arch=amd64/sticky=windows-build:100gb:work
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+      - uses: zlangbert/homelab-ci-action@v1
+        with:
+          fail_if_unavailable: true
+          sticky_cache: |
+            rustup
+            zig
+      - shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!(Test-Path "$env:CARGO_HOME\bin\rustup.exe")) {
+            & 'C:\ProgramData\CI-Bootstrap\rustup-init.exe' -y --no-modify-path --profile minimal --default-toolchain none
+          }
+          rustup toolchain install --no-self-update
+          cargo test --locked
+```
+
+The action uses `S:\CI\cache\cargo`, `S:\CI\cache\rustup` and `S:\CI\cache\zig\cache`.
+The Windows image supplies Zig. Directory mappings use junctions so the standard
+job user can create them without symlink privileges. Custom paths accept both
+`~/sdk` and `~\sdk` on Windows.
 
 ### Versioned custom paths
 
@@ -103,7 +161,7 @@ command that doesn't see the variable in a job that compiled something has the u
 ## Test
 
 ```sh
-node --test lib.test.mjs
+node --test *.test.mjs
 ```
 
 ## Publish

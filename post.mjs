@@ -1,23 +1,8 @@
 import fs from "node:fs";
-import path from "node:path";
-import {
-  cargoMarksUnits,
-  collectCargoTargetDirs,
-  detectActiveToolchains,
-  pruneCargoIncremental,
-  pruneUnusedCargo,
-  pruneUnusedToolchains,
-  readDiskUsage,
-  reconcileActiveRustToolchain,
-  runHighWaterCleanup,
-} from "./lib.mjs";
-
-const GIB = 1024 ** 3;
-
-function fmtUsage(u) {
-  if (!u) return "unknown";
-  return `${u.usedPct.toFixed(1)}% (${(u.freeBytes / GIB).toFixed(1)} GiB free)`;
-}
+import { collectCargoTargetDirs } from "./cache.mjs";
+import { cargoMarksUnits, pruneCargoIncremental, pruneUnusedCargo } from "./cargo.mjs";
+import { fmtUsage, readDiskUsage, runHighWaterCleanup } from "./pressure.mjs";
+import { maintainToolchains } from "./toolchains.mjs";
 
 function pruneUnusedCargoOnDisk(stickyDir, targetDirs, workspace) {
   if (/^(false|0|off|no)$/i.test((process.env.INPUT_PRUNE_UNUSED_CARGO ?? "true").trim())) return;
@@ -32,16 +17,7 @@ function pruneUnusedCargoOnDisk(stickyDir, targetDirs, workspace) {
   }
 }
 
-function main() {
-  const stickyDir = process.env.RUNS_ON_STICKYDISK_DIR ?? "";
-  if (!stickyDir || !fs.existsSync(stickyDir)) return;
-
-  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
-  const targetDirs = collectCargoTargetDirs(stickyDir, {
-    cargoTargetDir: process.env.CARGO_TARGET_DIR ?? "",
-    workspace,
-  });
-
+function pruneCargo(stickyDir, targetDirs, workspace) {
   // First, so the high-water valve below sees the result.
   try {
     pruneUnusedCargoOnDisk(stickyDir, targetDirs, workspace);
@@ -62,61 +38,23 @@ function main() {
       );
     }
   }
+}
 
-  const toolchainDays = Number.parseInt(process.env.INPUT_TOOLCHAIN_TTL_DAYS ?? "14", 10);
-  const active = detectActiveToolchains({ stickyDir, workspace });
-  if (active.rustup.length > 0) {
-    reconcileActiveRustToolchain({
-      stickyDir,
-      activeToolchain: active.rustup[0],
-      clearOnChange: false,
-    });
-  }
-  if (Number.isFinite(toolchainDays) && toolchainDays > 0) {
-    const stampsRoot = path.join(stickyDir, "cache", ".toolchain-stamps");
+function main() {
+  const stickyDir = process.env.STATE_stickyDir;
+  if (!stickyDir || !process.env.STATE_policy || !fs.existsSync(stickyDir)) return;
 
-    const rustupHome = process.env.RUSTUP_HOME || path.join(stickyDir, "cache", "rustup");
-    const removedRust = pruneUnusedToolchains({
-      toolchainsDir: path.join(rustupHome, "toolchains"),
-      stampsDir: path.join(stampsRoot, "rustup"),
-      activeNames: active.rustup,
-      ttlDays: toolchainDays,
-    });
-    if (removedRust.length > 0) {
-      console.log(
-        `Pruned ${removedRust.length} unused rustup toolchain(s) older than ${toolchainDays}d: ${removedRust.join(", ")}`,
-      );
-    }
-
-    const removedZig = pruneUnusedToolchains({
-      toolchainsDir: path.join(stickyDir, "cache", "zig", "toolchains"),
-      stampsDir: path.join(stampsRoot, "zig"),
-      activeNames: active.zig,
-      ttlDays: toolchainDays,
-    });
-    if (removedZig.length > 0) {
-      console.log(
-        `Pruned ${removedZig.length} unused zig toolchain(s) older than ${toolchainDays}d: ${removedZig.join(", ")}`,
-      );
-    }
-
-    for (const { key, version } of JSON.parse(process.env.STATE_customToolchains ?? "[]")) {
-      const removed = pruneUnusedToolchains({
-        toolchainsDir: path.join(stickyDir, "cache", "custom-versions", key),
-        stampsDir: path.join(stampsRoot, "custom", key),
-        activeNames: [version],
-        ttlDays: toolchainDays,
-      });
-      if (removed.length > 0) {
-        console.log(`Pruned unused versions of ${key} older than ${toolchainDays}d: ${removed.join(", ")}`);
-      }
-    }
-  }
+  const policy = JSON.parse(process.env.STATE_policy);
+  const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+  const targetDirs = collectCargoTargetDirs(stickyDir, { policy, workspace, cargoTargetDir: process.env.CARGO_TARGET_DIR });
+  if (targetDirs.length) pruneCargo(stickyDir, targetDirs, workspace);
+  maintainToolchains({ stickyDir, policy, workspace, targetDirs, beforeBuild: false });
 
   const highWaterPct = Number.parseInt(process.env.INPUT_HIGH_WATER_PCT ?? "80", 10);
   if (Number.isFinite(highWaterPct) && highWaterPct > 0) {
     const res = runHighWaterCleanup({
       stickyDir,
+      policy,
       targetDirs,
       highWaterPct,
     });

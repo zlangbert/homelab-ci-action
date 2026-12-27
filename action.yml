@@ -1,28 +1,29 @@
-name: Homelab macOS Sticky Cache
-description: Maps language/tool caches and custom paths onto a macOS RunsOn-style sticky disk, and prunes what the job no longer uses in the post step.
+name: Homelab Sticky Cache
+description: Maps language/tool caches and custom paths onto a macOS, Linux or Windows RunsOn-style sticky disk, and prunes what the job no longer uses in the post step.
 inputs:
   sticky_cache:
     description: |
       Newline-separated cache entries matching RunsOn's sticky_cache syntax.
-      Presets: rust (or cargo), rust-target (or cargo-target), rustup, zig, go, node (or npm), pnpm, bun, uv, python (or pip), homebrew (or brew), xcode (or spm).
+      Only selected presets enable tool-specific setup and cleanup.
+      Presets: rust (or cargo), rust-target (or cargo-target), rustup, zig, go, node (or npm), pnpm, bun, uv, python (or pip), homebrew (or brew, macOS and Linux), xcode (or spm, macOS only).
       Custom paths: custom,path=target,path=~/.cache/tool
       Versioned installs: custom,path=~/.local/share/sdk,version=1.2.3
     required: false
     default: ""
   prune_incremental_days:
-    description: "Prune Cargo incremental session directories older than N days in the post step (0 disables)."
+    description: "With a Rust preset, prune Cargo incremental sessions older than N days after the job (0 disables)."
     required: false
     default: "3"
   prune_unused_cargo:
-    description: "After a job where every step passed, remove the Cargo build units and incremental directories the job's cargo commands didn't use (needs a nightly cargo; false disables)."
+    description: "With a Rust preset and nightly Cargo, remove unused build units and orphaned incremental directories after a successful job (false disables)."
     required: false
     default: "true"
   toolchain_ttl_days:
-    description: "Prune rustup, zig and versioned custom installs unused for N days in the post step (0 disables)."
+    description: "Prune selected rustup, zig and versioned custom installs unused for N days in the post step (0 disables)."
     required: false
     default: "14"
   high_water_pct:
-    description: "Disk usage percentage threshold on the sticky disk that triggers tiered cache shedding in the post step (0 disables)."
+    description: "Disk usage percentage that triggers cleanup of the selected caches (0 disables)."
     required: false
     default: "80"
   fail_if_unavailable:
