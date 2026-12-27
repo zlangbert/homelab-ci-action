@@ -36,13 +36,16 @@ function job(t) {
   const log = t.mock.method(console, "log", () => {});
   const read = file => fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   const child = (call = 0) => spawn.mock.calls[call].arguments[2].env;
+  const mockStats = (json, report) => spawn.mock.mockImplementation((_, [command]) => ({
+    status: 0, stdout: command === "--stop-server" ? report : json,
+  }));
   const post = () => finish({ ...env, STATE_mode: read(env.GITHUB_STATE).trim().split("=")[1] });
   t.after(() => {
     const outputs = [read(env.GITHUB_ENV), read(env.GITHUB_STATE), read(env.GITHUB_STEP_SUMMARY),
       ...log.mock.calls.map(c => c.arguments.join(" ")), ...spawn.mock.calls.map(c => c.arguments[1].join(" "))];
     assert.doesNotMatch(outputs.join("\n"), /test-(?:key|secret|session|runner|oidc)|AWS_/);
   });
-  return { env, tmp, fetch, spawn, log, child, read, post };
+  return { env, tmp, fetch, spawn, log, child, read, mockStats, post };
 }
 
 test("main exchanges the job identity for a one-hour writer session scoped to the daemon", async (t) => {
@@ -85,7 +88,7 @@ test("main exchanges the job identity for a one-hour writer session scoped to th
 });
 
 test("a PR with a main ref gets a reader, local writes and per-tier statistics without a sticky disk", async (t) => {
-  const { env, tmp, child, fetch, spawn, post, read } = job(t);
+  const { env, tmp, child, fetch, spawn, post, read, mockStats } = job(t);
   env.GITHUB_EVENT_NAME = "pull_request";
   env.INPUT_LOCAL_SIZE = "512M";
   await setup(env);
@@ -93,16 +96,13 @@ test("a PR with a main ref gets a reader, local writes and per-tier statistics w
   assert.equal(child().SCCACHE_S3_RW_MODE, "READ_ONLY");
   assert.equal(child().SCCACHE_CACHE_SIZE, "512M");
   assert.equal(path.dirname(child().SCCACHE_DIR), tmp);
-  const stats = {
-    multi_level: [
-      { hits: 2, misses: 1, writes: 0, write_failures: 0, backfills_to: 1 },
-      { hits: 1, misses: 0, writes: 0, write_failures: 0, backfills_to: 0 },
-    ],
-    cache_read_errors: 0, cache_timeouts: 1,
-  };
-  spawn.mock.mockImplementationOnce(() => ({ status: 0, stdout: JSON.stringify({ effective_cache_mode: "ReadWrite", stats }) }));
+  const report = "Cache hits (Rust)    3\n  L1 (s3) hits    1\nCache size    42 MiB\nMax cache size    512 MiB\n";
+  mockStats(JSON.stringify({ stats: { multi_level: [{}, {}] } }), report);
   post();
-  assert.match(read(env.GITHUB_STEP_SUMMARY), /\| Disk \| 2 \| 1 \| 0 \| 0 \| 1 \|\n\| S3 \| 1 \| 0 \| 0 \| 0 \| 0 \|/);
+  const summary = read(env.GITHUB_STEP_SUMMARY);
+  assert.match(summary, /<details>.*<summary>sccache \(S3 reader\)<\/summary>/s);
+  assert.ok(summary.includes(report));
+  assert.match(summary, /<\/details>/);
   assert.deepEqual(spawn.mock.calls.map(c => c.arguments[1][0]), ["--start-server", "--show-adv-stats", "--stop-server"]);
   assert.equal(child(1).AWS_SESSION_TOKEN, undefined);
   assert.equal(child(2).AWS_SESSION_TOKEN, undefined);
@@ -153,31 +153,47 @@ test("unavailable or linked sticky directories fall back to runner temp without 
   assert.ok(!fs.existsSync(path.join(tmp, "sccache")));
 });
 
-test("failed remote startup retries locally, and post still stops the server on bad stats", async (t) => {
+test("failed remote startup retries locally and reports disk stats without a remote check", async (t) => {
   const { env, spawn, child, post, read } = job(t);
   spawn.mock.mockImplementationOnce(() => ({ status: 1, stderr: "test-secret" }));
   await setup(env);
   assert.equal(child(1).SCCACHE_MULTILEVEL_CHAIN, "disk");
   assert.equal(child(1).AWS_SECRET_ACCESS_KEY, undefined);
   assert.equal(read(env.GITHUB_STATE), "mode=disk\n");
-  spawn.mock.mockImplementationOnce(() => ({ status: 1, stdout: "test-key" }));
+  spawn.mock.mockImplementationOnce(() => ({ status: 0, stdout: "Cache size    32 MiB\n" }));
   post();
-  assert.deepEqual(spawn.mock.calls.at(-1).arguments[1], ["--stop-server"]);
+  assert.deepEqual(spawn.mock.calls.map(c => c.arguments[1][0]), ["--start-server", "--start-server", "--stop-server"]);
+  assert.match(read(env.GITHUB_STEP_SUMMARY), /sccache \(disk only\).*Cache size    32 MiB/s);
 });
 
-test("post distinguishes failed uploads from a replacement disk-only daemon", async (t) => {
+test("a failed shutdown warns without publishing command output", (t) => {
   const { env, spawn, log, read } = job(t);
-  const disk = { hits: 1, misses: 2, writes: 2, write_failures: 0, backfills_to: 0 };
-  const s3 = { ...disk, hits: 0, writes: 0, write_failures: 2 };
-  for (const levels of [[disk, s3], [disk]]) {
-    const stats = { multi_level: levels, cache_read_errors: 0, cache_timeouts: 0 };
-    spawn.mock.mockImplementationOnce(() => ({ status: 0, stdout: JSON.stringify({ effective_cache_mode: "ReadWrite", stats }) }));
+  spawn.mock.mockImplementationOnce(() => ({ status: 1, stdout: "test-key" }));
+  finish({ ...env, STATE_mode: "disk" });
+  assert.match(log.mock.calls[0].arguments[0], /^::warning::Could not stop/);
+  assert.equal(read(env.GITHUB_STEP_SUMMARY), "");
+});
+
+test("post distinguishes failed uploads from a replacement disk-only daemon", (t) => {
+  const { env, mockStats, log, read } = job(t);
+  for (const multi_level of [[{}, { write_failures: 2 }], [{}]]) {
+    mockStats(JSON.stringify({ stats: { multi_level } }), "Cache size    32 MiB\n");
     finish({ ...env, STATE_mode: "writer" });
   }
   const warnings = log.mock.calls.map(c => c.arguments[0]).filter(line => line.startsWith("::warning::"));
   assert.match(warnings[0], /2 objects to S3/);
   assert.match(warnings[1], /only the disk tier/);
-  assert.match(read(env.GITHUB_STEP_SUMMARY), /### sccache \(disk only\)/);
+  assert.match(read(env.GITHUB_STEP_SUMMARY), /sccache \(S3 writer\)/);
+  assert.match(read(env.GITHUB_STEP_SUMMARY), /sccache \(disk only\)/);
+});
+
+test("shutdown reports native statistics even when the remote check fails", (t) => {
+  const { env, spawn, mockStats, log, read } = job(t);
+  mockStats("invalid JSON", "Cache location    <local> & </pre>\n");
+  finish({ ...env, STATE_mode: "reader" });
+  assert.equal(spawn.mock.calls.at(-1).arguments[1][0], "--stop-server");
+  assert.match(log.mock.calls[0].arguments[0], /^::warning::/);
+  assert.match(read(env.GITHUB_STEP_SUMMARY), /&lt;local&gt; &amp; &lt;\/pre&gt;/);
 });
 
 test("a state file error shuts down the daemon immediately", async (t) => {

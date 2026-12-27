@@ -218,8 +218,11 @@ to the sccache daemon and is never persisted or renewed.
 Remote access needs HTTPS to `ci-cache.internal.home.zachlangbert.com`.
 An unavailable identity or endpoint leaves disk caching enabled. A remote
 hit fills the local cache, including on PRs. Remote writes are best effort.
-A replacement daemon started mid-job uses disk only. The post step reports
-hits, misses, writes, write failures and backfills by tier in the job summary.
+A replacement daemon started mid-job uses disk only. Expand **sccache** in the
+job summary for the full native report, including local cache usage and limit,
+hit rates by language and tier, timings and reasons a compile was not cacheable.
+The post step also logs the report and warns if S3 writes failed or the daemon
+lost its remote tier.
 
 ## `prune/`
 
