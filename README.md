@@ -41,6 +41,12 @@ mtimes and ignored files including `target/`. Keep secrets and temporary files o
 checkout. Use one repository per lineage. Git can overwrite conflicting files and
 `actions/checkout` can recreate the checkout if the remote changes.
 
+The `workspace` preset adds the physical checkout path to Git's `safe.directory`
+for subsequent steps in this job. This lets Git read a checkout owned by a
+previous VM's user, including through a Windows junction. The action appends
+to existing `GIT_CONFIG_COUNT` entries via `GITHUB_ENV` and leaves global Git
+configuration untouched. Ordinary checkouts without a sticky disk skip this step.
+
 To control checkout separately, use the root action's `workspace` preset alone as the first
 step. The action leaves its working directory before replacing the runner's empty directory
 with a symlink or Windows junction. It accepts an existing mapping to the same checkout

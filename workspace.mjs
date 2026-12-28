@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createDirectoryLink, isDirectory, isDescendant, stickyDirectory } from "./filesystem.mjs";
+import { createDirectoryLink, isDirectory, isDescendant, pathsFor, stickyDirectory } from "./filesystem.mjs";
 
 // Preserve the runner's _work/<repo>/<repo> suffix so existing checkouts and build paths survive.
 function workspacePaths(stickyDir, workspace) {
@@ -44,7 +44,7 @@ export function mapWorkspace(stickyDir, workspace) {
   if (!isDirectory(path.join(checkout, ".git")) && fs.readdirSync(checkout).length) {
     throw new Error("Expected an empty sticky checkout or a real .git directory at " + checkout);
   }
-  if (linked) return;
+  if (linked) return checkout;
 
   // Node actions start in GITHUB_WORKSPACE. Release the Windows cwd handle
   // before rmdir. Never merge a checkout or recursively delete job files.
@@ -57,4 +57,22 @@ export function mapWorkspace(stickyDir, workspace) {
     throw err;
   }
   console.log(`Sticky workspace: ${workspace} -> ${checkout}`);
+  return checkout;
+}
+
+// A restored checkout can belong to a previous VM's user. Git checks the physical
+// path, and actions/checkout's temporary safe.directory ends with its own step.
+export function workspaceGitEnv(checkout, env = process.env, platform = process.platform) {
+  if (/[\r\n]/.test(checkout)) throw new Error("Sticky checkout path contains a line break");
+  const directory = checkout.replaceAll(pathsFor(platform).sep, "/");
+  const count = env.GIT_CONFIG_COUNT || "0";
+  const index = Number(count);
+  if (!/^\d+$/.test(count) || index >= 2147483647) throw new Error("Invalid GIT_CONFIG_COUNT");
+  if (index > 0 && env[`GIT_CONFIG_KEY_${index - 1}`] === "safe.directory" &&
+      env[`GIT_CONFIG_VALUE_${index - 1}`] === directory) return [];
+  return [
+    `GIT_CONFIG_COUNT=${index + 1}`,
+    `GIT_CONFIG_KEY_${index}=safe.directory`,
+    `GIT_CONFIG_VALUE_${index}=${directory}`,
+  ];
 }
