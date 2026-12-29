@@ -11,7 +11,7 @@ function pruneUnusedCargoOnDisk(stickyDir, targetDirs, workspace) {
     console.log(`${version} (not marking units: pruning only where a reused unit carries a mark)`);
   }
   const before = readDiskUsage(stickyDir);
-  const res = pruneUnusedCargo(targetDirs, { allowUnmarked: marks });
+  const res = pruneUnusedCargo(targetDirs, { allowUnmarked: marks, pruneOnFailure: true });
   if (res.pruned + res.incremental > 0) {
     console.log(`Sticky disk: ${fmtUsage(before)} -> ${fmtUsage(readDiskUsage(stickyDir))}.`);
   }

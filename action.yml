@@ -16,7 +16,7 @@ inputs:
     required: false
     default: "3"
   prune_unused_cargo:
-    description: "With a Rust preset and nightly Cargo, remove unused build units and orphaned incremental directories after a successful job (false disables)."
+    description: "With a Rust preset and nightly Cargo, prune unused units and orphaned incremental directories from targets the job used, on success or failure (false disables)."
     required: false
     default: "true"
   toolchain_ttl_days:
@@ -32,7 +32,7 @@ inputs:
     required: false
     default: "false"
   job_status:
-    description: "Leave unset. The post step reads the job's outcome from it, so it prunes unused build units only after a job that passed."
+    description: "Leave unset. The post step checks for success or failure before pruning unused Cargo build units."
     required: false
     default: ${{ job.status }}
 outputs:

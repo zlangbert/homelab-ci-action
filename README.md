@@ -73,7 +73,7 @@ Checkout v7 scopes its credential file to the logical Git directory. The composi
 | Input | Default | Description |
 |---|---|---|
 | `sticky_cache` | `""` | Use `workspace` alone before checkout or enter tool presets after checkout, one per line. Choose `rust`/`cargo`, `rust-target`/`cargo-target`, `rustup`, `zig`, `go`, `node`/`npm`, `pnpm`, `bun`, `uv`, `python`/`pip`, `homebrew`/`brew` (macOS and Linux), `xcode`/`spm` (macOS only), or `custom,path=...`. Unsupported platforms skip a preset with a warning. |
-| `prune_unused_cargo` | `"true"` | After a job that passed, remove the Cargo build units it didn't use. See [below](#unused-cargo-build-units). |
+| `prune_unused_cargo` | `"true"` | After success or failure, remove unused units from Cargo targets the job used. See [below](#unused-cargo-build-units). |
 | `prune_incremental_days` | `"3"` | Remove Cargo incremental session directories older than N days. `0` disables. |
 | `toolchain_ttl_days` | `"14"` | Remove `rustup`, `zig` and versioned custom installs unused for N days, keeping the active and last versions. `0` disables. |
 | `high_water_pct` | `"80"` | Start reclaiming space from selected caches at this usage percentage. Setup starts 10 points earlier. See [disk pressure](#disk-pressure). `0` disables. |
@@ -167,13 +167,18 @@ Cargo never deletes a build unit it has stopped using, so `target/` fills with b
 dependency versions. The action sets `CARGO_UNSTABLE_MTIME_ON_USE=true`, which makes a nightly cargo touch each unit it
 reuses, and the post step removes the units untouched since the job began.
 
-- **Nightly only.** A stable cargo ignores the variable, and nothing is pruned.
-- **Only after a job that passed**, read from the `job_status` input. Leave it unset.
+- **Sticky disks keep failed builds.** After successful setup, the post step prunes unused units and orphaned
+  incremental directories on `success` or `failure`. Leave `job_status` unset. Cancelled, skipped and unknown
+  outcomes skip this pruning. [Disk pressure cleanup](#disk-pressure) runs independently.
+- **Early failures.** If lint uses Cargo but fails before tests run, the next job may need to rebuild test
+  binaries. Set `prune_unused_cargo: false` to keep unused units on both success and failure.
 - **One job shape per `sticky=<name>`.** Jobs that run different cargo commands on the same disk prune each other's
   units. Give them different names, or set `prune_unused_cargo: false`.
-- **Full rebuilds on nightly.** After a toolchain, `rustflags`, or core dependency bump where no prior unit carries a
-  reuse mark, both the sticky post step and `prune/` still prune superseded units when `cargo --version` is nightly,
-  the flag is still set, and the job used at least one unit. On a sticky disk, if the active rustup toolchain changes
+- **Evidence of use.** Both actions need a job start time and at least one unit used since then in the target
+  directory. They look for a reuse mark on a unit built before the job. A full rebuild can leave no such mark,
+  so newly built units also suffice when `cargo --version` reports nightly or dev and the flag is still set.
+  Stable Cargo ignores the flag.
+- **Toolchain changes.** On a sticky disk, if the active rustup toolchain changes
   from the previous run, the main step also clears dead Cargo compiler output (`build/`, `deps/`, `.fingerprint/`,
   `incremental/`) before the build starts while leaving `target/tmp/` intact.
 
@@ -232,8 +237,8 @@ lost its remote tier.
 
 ## `prune/`
 
-The same pruning for a job that keeps `target/` in `actions/cache`. Runs on Linux (container jobs too), macOS and
-Windows.
+For jobs that keep `target/` in `actions/cache`, this standalone action prunes only while the job is passing,
+even if the step uses `if: always()`. Runs on Linux (container jobs too), macOS and Windows.
 
 ```yaml
 - uses: actions/cache/restore@v4

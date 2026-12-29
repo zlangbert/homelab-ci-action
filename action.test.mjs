@@ -181,6 +181,48 @@ test("sticky post only prunes after successful setup, including jobs with a fail
   assert.equal(fs.readFileSync(pathFile, "utf8").trim(), path.join(tmp, "cache", "cargo", "bin"));
 });
 
+test("sticky post prunes unused units on failure only with evidence of Cargo use", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-failure-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const workspace = path.join(tmp, "_work", "org", "repo");
+  const profile = path.join(workspace, "target", "debug");
+  const start = Date.now() - 60_000;
+  const built = start - DAY_MS;
+  const stale = makeUnit(profile, "app", "aaaa", "test-lib-app", { built });
+  const orphan = path.join(profile, "incremental", "app-aaaa");
+  fs.mkdirSync(path.join(orphan, "s-recent-final"), { recursive: true });
+  const state = path.join(tmp, "state");
+  const setup = runSticky(tmp, "main.mjs", { GITHUB_WORKSPACE: workspace, GITHUB_STATE: state, INPUT_STICKY_CACHE: "rust" });
+  assert.equal(setup.status, 0, setup.stderr);
+  const saved = readState(state);
+  const post = (extra = {}) => {
+    const result = runSticky(tmp, "post.mjs", {
+      ...saved, GITHUB_WORKSPACE: workspace, INPUT_PRUNE_UNUSED_CARGO: "true",
+      HOMELAB_CI_JOB_START_MS: String(start), INPUT_JOB_STATUS: "failure", ...extra,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+
+  // Without a known marking toolchain, a fresh build alone is insufficient.
+  const fresh = makeUnit(profile, "core", "bbbb", "lib-core", { built: start + 30_000 });
+  assert.match(post(), /kept all 2 build units/);
+  const reused = makeUnit(profile, "serde", "cccc", "lib-serde", { built, used: start + 30_000 });
+  for (const status of ["cancelled", "skipped", "unexpected", ""]) {
+    assert.match(post({ INPUT_JOB_STATUS: status }), /kept all Cargo build units/);
+  }
+  post({ INPUT_PRUNE_UNUSED_CARGO: "false" });
+  post({ HOMELAB_CI_JOB_START_MS: "" });
+  assert.ok(fs.existsSync(stale));
+  assert.ok(fs.existsSync(orphan));
+
+  assert.match(post(), /kept 2 build units this job used, pruned 1 it didn't and 1 orphaned incremental directory/);
+  assert.ok(fs.existsSync(fresh));
+  assert.ok(fs.existsSync(reused));
+  assert.ok(!fs.existsSync(stale));
+  assert.ok(!fs.existsSync(orphan));
+});
+
 test("sticky action reuses custom versions and retires only the unused ones", (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sticky-versions-"));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -271,8 +313,17 @@ test("sticky action: main exports the job start, clears on toolchain bump, and p
     assert.match(held.stdout, /kept all 2 build units\. None built before this job was marked/);
     assert.equal(fs.existsSync(old), true);
 
-    // Nightly cargo after a full rebuild (no reuse mark): prunes superseded units on the first green run.
+    // Nightly cargo after a full rebuild (no reuse mark): prune on either outcome, but only if Cargo ran.
     setCargo("cargo 1.103.0-nightly (a1b2c3d4e 2026-12-12)");
+    const unused = post({ INPUT_JOB_STATUS: "failure", HOMELAB_CI_JOB_START_MS: String(Date.now()) });
+    assert.match(unused.stdout, /No cargo command has used them/);
+    assert.ok(fs.existsSync(old));
+    const failed = post({ INPUT_JOB_STATUS: "failure" });
+    assert.equal(failed.status, 0, failed.stderr);
+    assert.ok(!fs.existsSync(old));
+    assert.ok(fs.existsSync(fresh));
+
+    makeUnit(debug, "serde", "aaaa", "lib-serde", { built: start - DAY_MS });
     const pruned = post();
     assert.equal(pruned.status, 0, pruned.stderr);
     assert.match(pruned.stdout, /kept 1 build units this job used, pruned 1 it didn't and 0 orphaned incremental directories\.\nSticky disk: /);

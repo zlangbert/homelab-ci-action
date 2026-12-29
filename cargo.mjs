@@ -240,15 +240,17 @@ export function cargoStartEnv(env = process.env, nowMs = Date.now()) {
 
 /**
  * Prunes the build units and incremental directories the job didn't use from `targetDirs`, and
- * logs what it did. Only after a job that passed: one that failed part way never reached some of
- * the units it would have used. Returns how many units it `kept` and `pruned`, and how many
- * `incremental` directories it removed.
+ * logs what it did. Sticky disks can persist failed builds, so their post step opts into
+ * pruning on failure. The standalone action only prunes while the job is passing.
  */
-export function pruneUnusedCargo(targetDirs, { allowUnmarked = false, env = process.env, log = console.log } = {}) {
+export function pruneUnusedCargo(targetDirs, {
+  allowUnmarked = false, pruneOnFailure = false, env = process.env, log = console.log,
+} = {}) {
   const total = { kept: 0, pruned: 0, incremental: 0 };
   const status = (env.INPUT_JOB_STATUS ?? "").trim();
-  if (status !== "success") {
-    log(`Job status is "${status || "unknown"}": kept all Cargo build units (unused ones are pruned after a job that passed).`);
+  const canPrune = status === "success" || (pruneOnFailure && status === "failure");
+  if (!canPrune) {
+    log(`Job status is "${status || "unknown"}": kept all Cargo build units.`);
     return total;
   }
   const since = Number(env[JOB_START_VAR]);
